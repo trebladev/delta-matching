@@ -73,13 +73,12 @@ public:
     static_assert(NumMmaWarpGroups == 2 || NumMmaWarpGroups == 3);
 
     /// Register requirement for Load and Math WGs
-    // ## FQ8-V9: the transpose warps live in the load WG; 24 regs starves the
-    // LDSM fragments + quad-shuffle temps + two-round addressing into local
-    // spills.  40/232 fits the file: 128*(40 + 2*232) = 64512 <= 65536.
-    // ## FQ8-V9 register split, MEASURED repeatedly: 24 spills the transposer
-    // to 31.7ms; 32 starves it into a crawl even at ILP=1; 40/232 is the point.
-    static constexpr uint32_t LoadRegisterRequirement = NumMmaWarpGroups == 2 ? 40 : 32;
-    static constexpr uint32_t MmaRegisterRequirement = NumMmaWarpGroups == 2 ? 232 : 160;
+    // ## FQ8-V9 history: with the in-smem transposer warps in the load WG, 24 regs spilled them (40/232 was required).
+    // Under FA3FP11_M17_GT=1 (the release flag: the Q / dO twins come from global memory) the transposer path is
+    // compiled out and the load WG only issues TMA + pipeline bookkeeping, so the head_dim-256 split is 24/240:
+    // 128*(24 + 2*240) = 64512 <= 65536 (measured: pass 1 -1.8..-2.3%, bitwise).
+    static constexpr uint32_t LoadRegisterRequirement = NumMmaWarpGroups == 2 ? 24 : 32;   // GT: the transposer warps idle; 24 frees 8 regs per MMA thread
+    static constexpr uint32_t MmaRegisterRequirement = NumMmaWarpGroups == 2 ? 240 : 160;
     // If you want to print from the producer warp, you'd need to increase the number of registers
     // Otherwise you'll get CUDA error.
     // static constexpr uint32_t LoadRegisterRequirement = 40;
@@ -108,6 +107,8 @@ public:
             alignas(16) typename MainloopPipelineQt::SharedStorage pipeline_qt;
             alignas(16) typename MainloopPipelineDOt::SharedStorage pipeline_dot;
             alignas(16) typename TileScheduler::SharedStorage smem_scheduler;
+            // pass 1: the psi cross-warpgroup amax slots (8 MMA warps; moved here from the mainloop tensor storage).
+            alignas(16) cute::array_aligned<float, 8, 16> smem_psired;
         } pipelines;
 
     };
@@ -267,7 +268,7 @@ public:
                      work_tile_info = scheduler.template get_next_work</*IsProducerWarp=*/true>(params.scheduler, work_tile_info)) {
                     auto block_coord_ = work_tile_info.get_block_coord(params.scheduler);
                     auto [n_block, bidh, bidb, _ /*split_idx*/] = block_coord_;
-                    cute::tuple<int32_t, int32_t, int32_t> block_coord = {n_block, bidh, bidb};
+                    cute::tuple<int32_t, int32_t, int32_t> block_coord = {n_block + params.mainloop.ds_key_tile_begin, bidh, bidb};
                     auto scheduler_prefetch = [&scheduler, &params, &work_tile_info]() {
                         scheduler.prefetch_next_work(params.scheduler, work_tile_info);
                     };
@@ -287,7 +288,7 @@ public:
                          work_tile_info = scheduler.template get_next_work</*IsProducerWarp=*/false>(params.scheduler, work_tile_info)) {
                         auto block_coord_ = work_tile_info.get_block_coord(params.scheduler);
                         auto [n_block, bidh, bidb, _ /*split_idx*/] = block_coord_;
-                        cute::tuple<int32_t, int32_t, int32_t> block_coord = {n_block, bidh, bidb};
+                        cute::tuple<int32_t, int32_t, int32_t> block_coord = {n_block + params.mainloop.ds_key_tile_begin, bidh, bidb};
                         mainloop.store_dq(params.mainloop, shared_storage, block_coord);
                     }
                 }
@@ -308,7 +309,7 @@ public:
                          work_tile_info = scheduler.template get_next_work</*IsProducerWarp=*/false>(params.scheduler, work_tile_info)) {
                         auto block_coord_ = work_tile_info.get_block_coord(params.scheduler);
                         auto [n_block, bidh, bidb, _ /*split_idx*/] = block_coord_;
-                        cute::tuple<int32_t, int32_t, int32_t> block_coord = {n_block, bidh, bidb};
+                        cute::tuple<int32_t, int32_t, int32_t> block_coord = {n_block + params.mainloop.ds_key_tile_begin, bidh, bidb};
                         mainloop.transpose_loop(params.mainloop, pipeline_q, pipeline_do, pipeline_qt, pipeline_dot,
                                                 smem_pipe_read_q_t, smem_pipe_read_do_t,
                                                 smem_pipe_write_qt, smem_pipe_write_dot,
@@ -336,7 +337,7 @@ public:
                  work_tile_info = scheduler.template get_next_work</*IsProducerWarp=*/false>(params.scheduler, work_tile_info)) {
                 auto block_coord_ = work_tile_info.get_block_coord(params.scheduler);
                 auto [n_block, bidh, bidb, _ /*split_idx*/] = block_coord_;
-                cute::tuple<int32_t, int32_t, int32_t> block_coord = {n_block, bidh, bidb};
+                cute::tuple<int32_t, int32_t, int32_t> block_coord = {n_block + params.mainloop.ds_key_tile_begin, bidh, bidb};
 
                 if constexpr (DeltaPass0) {
                     // ## FP11-M5 pass 0: delta partials only; no dK/dV
@@ -355,6 +356,12 @@ public:
                         params.mainloop, pipeline_q, pipeline_do, pipeline_qt, pipeline_dot,
                         smem_pipe_read, smem_pipe_read_do, smem_pipe_read_qt, smem_pipe_read_dot,
                         tdKrdK, tdVrdV, threadIdx.x - NumCopyThreads, work_idx, block_coord, shared_storage);
+                    if constexpr (CollectiveMainloop::TwoAxis) {
+                        if (params.mainloop.panel.query_begin + params.mainloop.panel.query_count
+                                < get<0>(params.mainloop.shape_Q) / 64) {
+                            continue;
+                        }
+                    }
                     if (tile_valid) {
                         epilogue.store(params.epilogue, tdKrdK, tdVrdV, shared_storage, tiled_mma_dKV,
                                        threadIdx.x - NumCopyThreads, block_coord);

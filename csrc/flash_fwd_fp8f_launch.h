@@ -21,6 +21,7 @@
 #include "mainloop_fwd_sm90_fp8f.hpp"
 #include "epilogue_fwd.hpp"
 #include "dm_epilogue_fwd_varlen.hpp"
+#include "cp_d128/epilogue_vt4_multicast.h"
 #include "flash_fwd_kernel_sm90_fq8f.h"
 #include "flash_fwd_fp8f_params.h"
 
@@ -29,7 +30,11 @@ using namespace cute;
 // ## Delta-Matching-128 (M19): the launch body is templated on the head dim; the d256 entry point
 // (run_flash_fwd_fp8f_d256) keeps its name and configuration verbatim, the d128 entry point instantiates
 // the same collective at kHeadDim 128 with the same 128 x 128 tile (FA3's own bf16 hd128 tile).
-template <bool Is_causal, int kHeadDim_, bool Varlen = false>
+// ## VT: d256 V-twin forward stages (the freed Vt buffers hold a 3rd K/V stage).
+#ifndef FA3FP11_D256_VTST
+#define FA3FP11_D256_VTST 3
+#endif
+template <bool Is_causal, int kHeadDim_, bool VTwin = false, bool Multicast = false, bool Varlen = false>
 void run_flash_fwd_fp8f_impl(Flash_fwd_fp8_params &params, cudaStream_t stream) {
     using Element = cutlass::float_e4m3_t;
     using ElementOut = cutlass::bfloat16_t;
@@ -44,23 +49,30 @@ void run_flash_fwd_fp8f_impl(Flash_fwd_fp8_params &params, cudaStream_t stream) 
     static constexpr int kBlockN = (kHeadDim_ < 256 && FA3FP11_HD128_BN256) ? 256 : 128;
     static constexpr bool MmaPV_is_RS = true;
     static constexpr bool IntraWGOverlap = true;
-    static constexpr int kStages = kHeadDim_ < 256 ? FA3FP11_HD128_FWDST : 2;   // hd128 forward K/V stages
+    static_assert(!(Varlen && (VTwin || Multicast)));
+    static_assert(!Multicast || (!Is_causal && VTwin && kHeadDim == 128 && kBlockM == 192 && kBlockN == 128));
+    static constexpr int kStages = kHeadDim < 256
+        ? (VTwin ? (Is_causal ? 3 : 4) : FA3FP11_HD128_FWDST)
+        : (VTwin ? FA3FP11_D256_VTST : 2);
 
     using TileShape_MNK = cute::Shape<Int<kBlockM>, Int<kBlockN>, Int<kHeadDim>>;
     using TileShape_MNK_PV = cute::Shape<Int<kBlockM>, Int<kHeadDimV>, Int<kBlockN>>;
-    using ClusterShape = cute::Shape<_1, _1, _1>;
+    using ClusterShape = cute::Shape<Int<Multicast ? 2 : 1>, _1, _1>;
     using CollectiveMainloop = flash::CollectiveMainloopFwdSm90Fp8F<
         kStages, ClusterShape, TileShape_MNK, kHeadDimV, Element, float, ArchTag,
         Is_causal, false /*Is_local*/, false /*Has_softcap*/, Varlen,
         false /*PagedKVNonTMA*/, false /*AppendKV*/, false /*HasQv*/,
-        MmaPV_is_RS, IntraWGOverlap, false /*PackGQA*/, false /*Split*/, false /*V_colmajor*/>;
+        MmaPV_is_RS, IntraWGOverlap, false /*PackGQA*/, false /*Split*/, false /*V_colmajor*/, VTwin>;
     using CollectiveEpilogue = std::conditional_t<Varlen,
         flash::CollectiveEpilogueFwdVarlen<
             TileShape_MNK_PV, ClusterShape, ElementOut, ArchTag, CollectiveMainloop::NumMmaThreads,
             true /*FP8_TransposeV*/>,
-        flash::CollectiveEpilogueFwd<
-            TileShape_MNK_PV, ClusterShape, ElementOut, ArchTag, CollectiveMainloop::NumMmaThreads,
-            false /*Varlen*/, false /*PackGQA*/, false /*Split*/, true /*FP8_TransposeV*/>>;
+        std::conditional_t<Multicast,
+            flash::CollectiveEpilogueFwdVtMulticast<TileShape_MNK_PV, ClusterShape, ElementOut, ArchTag,
+                CollectiveMainloop::NumMmaThreads, false, false, false, true>,
+            flash::CollectiveEpilogueFwd<
+                TileShape_MNK_PV, ClusterShape, ElementOut, ArchTag, CollectiveMainloop::NumMmaThreads,
+                false /*Varlen*/, false /*PackGQA*/, false /*Split*/, true /*FP8_TransposeV*/>>>;
     static constexpr int NumProducerThreads = CollectiveMainloop::NumProducerThreads;
     using SchedulerPersistent = std::conditional_t<Varlen,
         flash::DMVarlenDynamicPersistentTileScheduler<kBlockM, CollectiveMainloop::NumMmaThreads, NumProducerThreads,
@@ -147,7 +159,7 @@ void run_flash_fwd_fp8f_impl(Flash_fwd_fp8_params &params, cudaStream_t stream) 
     int device;
     CHECK_CUDA(cudaGetDevice(&device));
     typename AttnKernel::Params kernel_params = AttnKernel::to_underlying_arguments({
-        mainloop_args, epilogue_args, {device, params.num_sm}, scheduler_args
+        mainloop_args, epilogue_args, {device, Multicast ? params.num_sm & ~1 : params.num_sm}, scheduler_args
     });
     dim3 grid_dims = AttnKernel::get_grid_shape(kernel_params);
     dim3 block_dims = AttnKernel::get_block_shape();
@@ -168,12 +180,23 @@ void run_flash_fwd_fp8f_impl(Flash_fwd_fp8_params &params, cudaStream_t stream) 
             { cudaError_t e_ = cudaGetLastError(); if (e_ != cudaSuccess) { fprintf(stderr, "[delta_matching fwd varlen] pad-zero: %s\n", cudaGetErrorString(e_)); exit(1); } }
         }
     }
-    CHECK_CUTLASS(cutlass::kernel_launch<AttnKernel>(grid_dims, block_dims, smem_size, stream, kernel_params, false /*launch_with_pdl*/));
+    if constexpr (Multicast) {
+        cutlass::ClusterLaunchParams cluster{grid_dims, block_dims, dim3(2, 1, 1), smem_size, stream};
+        CHECK_CUTLASS(cutlass::launch_kernel_on_cluster(cluster, reinterpret_cast<void const*>(kernel), kernel_params));
+    } else {
+        CHECK_CUTLASS(cutlass::kernel_launch<AttnKernel>(grid_dims, block_dims, smem_size, stream, kernel_params, false /*launch_with_pdl*/));
+    }
 }
 
 template <bool Is_causal>
 void run_flash_fwd_fp8f_d256(Flash_fwd_fp8_params &params, cudaStream_t stream) {
     run_flash_fwd_fp8f_impl<Is_causal, 256>(params, stream);
+}
+
+// ## VT: v_ptr / v_*_stride describe the V twin (b, h_k, d, s_k) [s_k contiguous]: v_row_stride = its d stride.
+template <bool Is_causal>
+void run_flash_fwd_fp8f_d256_vt(Flash_fwd_fp8_params &params, cudaStream_t stream) {
+    run_flash_fwd_fp8f_impl<Is_causal, 256, true>(params, stream);
 }
 
 // ## Delta-Matching-128
@@ -184,10 +207,10 @@ void run_flash_fwd_fp8f_d128(Flash_fwd_fp8_params &params, cudaStream_t stream) 
 
 template <bool Is_causal>
 void run_flash_fwd_fp8f_varlen_d256(Flash_fwd_fp8_params &params, cudaStream_t stream) {
-    run_flash_fwd_fp8f_impl<Is_causal, 256, true>(params, stream);
+    run_flash_fwd_fp8f_impl<Is_causal, 256, false, false, true>(params, stream);
 }
 
 template <bool Is_causal>
 void run_flash_fwd_fp8f_varlen_d128(Flash_fwd_fp8_params &params, cudaStream_t stream) {
-    run_flash_fwd_fp8f_impl<Is_causal, 128, true>(params, stream);
+    run_flash_fwd_fp8f_impl<Is_causal, 128, false, false, true>(params, stream);
 }

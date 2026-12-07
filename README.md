@@ -84,13 +84,141 @@ a different numerics arm, for baselines only). A `DM_BF16_DP=1` library serves t
 route of the training repository, delta-matching-train (`https://github.com/cxcscmu/delta-matching-train`);
 `dm_attn_func` refuses it with a clear error, and `build_bf16dp()` on the loaded ops tells the builds apart.
 
+## Context parallelism
+
+`delta_matching.context_parallel.matched_attention` accepts a caller-owned PyTorch
+process group and BF16 tensors in `[batch, local_tokens, heads, head_dim]` layout.
+It uses causal zigzag self-attention with grouped-query heads at dimensions 128
+and 256 on Hopper SM90 and Blackwell SM100.
+
+For a Blackwell-only installation, build the Python package without the Hopper
+extension. See the [SM100 build guide](delta_matching/sm100/README.md) for the
+CuTe DSL and FlashAttention runtime requirements. The context-parallel path was
+tested with PyTorch 2.15.0+cu132 on both architectures.
+
+```bash
+DM_BUILD_SM100_ONLY=1 python -m pip install --no-build-isolation .
+```
+
+Select the CUDA device for each rank before initializing NCCL and calling the
+operator. The example assumes an initialized process group and full-length
+projections on the rank's CUDA device.
+
+```python
+import torch.distributed as dist
+from delta_matching.context_parallel import matched_attention, zigzag_indices
+
+rank = dist.get_rank(cp_group)
+size = dist.get_world_size(cp_group)
+indices = zigzag_indices(rank, size, q_full.shape[1], q_full.device)
+local_out = matched_attention(
+    q_full.index_select(1, indices), k_full.index_select(1, indices), v_full.index_select(1, indices),
+    group=cp_group,
+)
+```
+
+A framework with zigzag-sharded tokens can pass its local projections directly.
+Each shard contains two equal-length spans in the order returned by
+`zigzag_indices`, using rank numbers within the CP group. Local tensor shapes
+must agree across ranks. All members must call the operator and its backward in
+the same order. Pass `group=None` to use WORLD after distributed initialization,
+or a single rank when distributed is uninitialized.
+
+| Local token count must be a multiple of | D128 | D256 |
+| --- | ---: | ---: |
+| SM100 | 256 | 256 |
+| SM90 with CP1 | 256 | 128 |
+| SM90 with CP greater than one | 512 | 256 |
+
+Keep the group alive through backward. The output is the local zigzag shard.
+The caller handles any output gathering and parameter gradient synchronization.
+Forward saves the local encoded Q/K/V and log-sum-exp. Backward replays
+encoded K/V to compute matched delta and gradients. On SM90, supported D128
+and D256 shapes reuse bounded panels of E4M3 dS in the native backward. Other
+SM90 shapes use dS recomputation, as does D256 SM100. The same API supports first-order
+`torch.compile(matched_attention, fullgraph=True)` with CUDA Graph capture
+disabled for the CP custom operators.
+
+The SM90 panel capacity is controlled by `DM_BWD_WS_LIMIT_GB` (default 8 GiB).
+Shapes or capacities outside the native panel policy use the recomputing path.
+
+## Sparse absorbed MLA on SM100
+
+`delta_matching.mla.sparse_mla` is an experimental training operator for the
+GLM-5.3-Flash absorbed geometry. It accepts BF16 queries `[1, Q, 64, 512]`,
+a BF16 latent shared by keys and values `[1, K, 512]`, and int32 physical token
+indices `[1, Q, T]` with up to 2,176 slots. This operator covers the absorbed
+query–latent dot product and shared-latent value reduction. It takes
+preselected indices and has no separate rotary score input. The default
+softmax scale is `1/16`. Causal masking aligns the ends of the query and
+key sequences. Output and input gradients are BF16.
+
+```python
+from delta_matching.mla import sparse_mla
+
+output = sparse_mla(absorbed_queries, shared_latent, selected_indices)
+```
+
+For the GLM-5.3-Flash four-token indexer, pass `grouped=True` with causal,
+equal-length queries and latents. Selector slots `0:2048` contain complete
+four-token groups aligned to four physical token IDs. Slots `2048:2051`
+contain the live causal tail. Fill unused slots with `-1`. The operator
+checks the layout and uses general sparse MLA for other selectors.
+
+```python
+output = sparse_mla(absorbed_queries, shared_latent, selected_indices, grouped=True)
+```
+
+Eager first-order autograd uses straight-through gradients on encoded
+operands. The statistics pass computes the softmax correction from the
+same FP8 score and upstream-gradient operands used in backward replay.
+Replay uses TMA sparse latent loads and emits FP8 score gradients one
+query chunk at a time. The latent reduction merges FP16 chunk updates
+in FP32, uses FP32 for heavily repeated keys, and retries in FP32 after
+overflow. Set `accumulation="fp32"` to reduce rounding in the latent sum.
+Both modes use nondeterministic atomics for the latent gradient.
+The grouped path uses a two-bank reduction for the first slab, a compact
+query-gradient loader, and context-sized chunks when `query_chunk` is
+omitted. It verifies the provisional dO scale against all gradient values
+and replays with the exact scale on a mismatch.
+
+`delta_matching.mla.sparse_mla_cp` accepts a caller-owned NCCL process
+group. In a group of size `P`, group rank `r` owns zigzag sequence blocks
+`r` and `2 * P - 1 - r`, in that order. Each rank supplies equally sized
+query and shared-latent shards. Selector rows follow the local zigzag query
+order and their values are global token IDs. For `P > 1`, the local token
+count is even and identical across ranks.
+All ranks call forward and backward in the same order with the same options.
+In training, every rank runs backward through this operator with at least
+one local operand requiring a gradient. The operator exchanges FP8 latent
+codes and reduce-scatters latent gradients in FP32 before casting to BF16.
+
+```python
+from delta_matching.mla import sparse_mla_cp
+
+output = sparse_mla_cp(local_queries, local_latent, selected_global, group=cp_group)
+```
+
+The tested GB200 environment used PyTorch 2.15.0+cu132, Triton 3.9.0, CUTLASS
+DSL 4.8.1 and the pinned FlashAttention-4 source below. The local CuTe
+specializations verify the pinned sources and patched results before
+compiling.
+
+```sh
+pip install "flash-attn-4[cu13] @ git+https://github.com/Dao-AILab/flash-attention.git@b2edfab9f8fa81205884cdc9c0b8859cd32934d3#subdirectory=flash_attn/cute"
+python -m pytest tests/test_mla.py tests/test_mla_gain.py tests/test_mla_grouped.py tests/test_mla_grouped_indices.py tests/test_mla_cp.py
+python -m benchmarks.bench_sparse_mla --grouped --lengths 32768 65536 131072
+torchrun --standalone --nproc-per-node=2 -m benchmarks.bench_sparse_mla \
+    --context-parallel --lengths 65536 131072
+```
+
 ## Tests and benchmarks
 
 ```bash
 pip install pytest
-python -m pytest tests/   # fp32 reference (both modes, both head dims, MHA and GQA, causal and full), determinism, the mode
-                          # identities, the two backward routes, the head-group split (bitwise), the API contract, the op
-                          # checks, torch.compile and CUDA-graph capture; needs a Hopper GPU (skipped elsewhere)
+python -m pytest tests/   # all applicable tests for the installed runtime and device
+python -m pytest tests/test_sm100.py tests/test_sm100_hd128_rectangular.py tests/test_sm100_hd256.py
+python -m pytest tests/test_context_parallel_compile.py   # graph tests with stand-in kernels and an SM100 layout test
 python benchmarks/bench.py --D 128 --N 8192   # ms per forward and per forward+backward, against flash-attention if installed
 ```
 
@@ -99,7 +227,7 @@ python benchmarks/bench.py --D 128 --N 8192   # ms per forward and per forward+b
 
 ## Memory, long context, CUDA graphs
 
-The backward materializes its dS' tiles in e4m3 over `batch * nheads * seqlen^2` bytes per call (1 GiB at batch 1,
+The standalone Hopper backward materializes its dS' tiles in e4m3 over `batch * nheads * seqlen^2` bytes per call (1 GiB at batch 1,
 16 heads, seqlen 8192; 64 GiB at 64k). When that would exceed `DM_BWD_WS_LIMIT_GB`, the backward runs per KV-head group
 or per query head (and takes the matched delta per group); the result is bitwise the single call's. The first call for a
 new shape runs host-side self-checks and builds cached tables, so warm up every shape before capturing a CUDA graph

@@ -9,3 +9,6 @@ template void run_flash_bwd_fp11_d256<true>(Flash_bwd_fp8_params &params, cudaSt
 template void run_flash_bwd_fp11_d256<false>(Flash_bwd_fp8_params &params, cudaStream_t stream);
 template void run_flash_bwd_fp11_varlen_d256<true>(Flash_bwd_fp8_params &params, cudaStream_t stream);
 template void run_flash_bwd_fp11_varlen_d256<false>(Flash_bwd_fp8_params &params, cudaStream_t stream);
+
+template void run_flash_bwd_fp11_d256_panel<true>(Flash_bwd_fp8_params &params, cudaStream_t stream, bool packed);
+template void run_flash_bwd_fp11_d256_panel<false>(Flash_bwd_fp8_params &params, cudaStream_t stream, bool packed);

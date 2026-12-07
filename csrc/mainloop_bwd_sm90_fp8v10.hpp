@@ -22,6 +22,7 @@
 #include "softmax.h"
 #include "utils.h"
 #include "copy_sm90_bulk_reduce.hpp"
+#include "flash_bwd_fp8_params.h"
 
 // ## FP11-M16 lever macros (the build passes them explicitly; 0 = the M10 code path).
 // ## FP11-M16 ER: release the RAW Q / dO stages right after the S / dP gemms
@@ -92,7 +93,7 @@ template <int Stages, int Stages_dO, int Stages_dS, class ClusterShape_, class T
         bool Is_causal_, bool Is_local_, bool Has_softcap_, bool Varlen_, bool Deterministic,
         bool SdP_swapAB_, bool dKV_swapAB_, bool dQ_swapAB_,
         int NumMmaWarpGroups=2, int AtomLayoutMSdP=1, int AtomLayoutNdKV=2, int AtomLayoutMdQ=1,
-        bool Mma_dP_is_RS=false, bool DeltaPass0_=false>
+        bool Mma_dP_is_RS=false, bool DeltaPass0_=false, bool TwoAxis_=false, bool PackedExchange=false>
 struct CollectiveMainloopBwdSm90Fp8V10 {
     // ## FQ8 (fa3fp8): the 7/7-fp8 d256 bwd on FA3's schedule.  Element is e4m3;
     // every transposed operand that bf16 read as an MN-major stride-view becomes a
@@ -145,6 +146,8 @@ struct CollectiveMainloopBwdSm90Fp8V10 {
     static constexpr bool Has_softcap = Has_softcap_;
     static constexpr bool Varlen = Varlen_;
     static constexpr bool DeltaPass0 = DeltaPass0_;
+    static constexpr bool TwoAxis = TwoAxis_;
+    static_assert(!TwoAxis || (!DeltaPass0 && FA3FP11_M17_GT && get<2>(TileShape_MNK{}) == 256));
     static constexpr int kAbl = FA3FP11_ABL;   // M16 timing ablations (0 in every shipped build)
 
     static constexpr bool SdP_swapAB = SdP_swapAB_;
@@ -540,7 +543,7 @@ struct CollectiveMainloopBwdSm90Fp8V10 {
         // anchored to the physical address, coordinate stores to the tensor base;
         // a base not aligned to the full swizzle period shows up as a uniform
         // XOR-phase between store and read (measured: XOR 0x20 on the m axis).
-        cute::array_aligned<Element, cute::cosize_v<SmemLayoutPdSt>, 1024> smem_pt;
+        cute::array_aligned<Element, 2 * cute::cosize_v<SmemLayoutPdSt>, 1024> smem_pt;   // H1a: [m parity]
         cute::array_aligned<Element, cute::cosize_v<SmemLayoutPdSt>, 1024> smem_dst;
         cute::array_aligned<Element, cute::cosize_v<SmemLayoutPdS>, 1024> smem_ds;
         // ## FP11-F3: 8 slots, one per MMA warp (fq8_psired[thread_idx/32] with
@@ -550,7 +553,8 @@ struct CollectiveMainloopBwdSm90Fp8V10 {
         // member-reorder away from corrupting the pipeline barriers).  sizeof
         // (TensorStorage) is 1024-aligned with ~1008 B of tail padding, so the
         // extra 16 B does not change the smem footprint.
-        cute::array_aligned<ElementAccum, 8, 16> smem_psired;
+        // H1a: smem_psired moved to the kernel's PipelineStorage (keeps this struct a 1024-B multiple with the
+        // parity-buffered smem_pt: the 32 B member used to round the struct up by a whole KB).
     };
     // ## FP11-M5 (pass-0 storage): only what the S/dP recompute consumes.
     // smem_k/v/q/do/kt/lse/dpsum keep the EXACT pass-1 member declarations
@@ -638,6 +642,9 @@ struct CollectiveMainloopBwdSm90Fp8V10 {
         float* const ptr_dbg_rows;      // [BH, nbn, 2, N] fp32 (pass-1 dS row-sum partials)
         float* const ptr_dbg_rowsabs;   // [BH, nbn, 2, N] fp32 (sum |dS|)
         unsigned int* const ptr_dbg_cks;  // [2, BH, nbm, nbn] u32 (XOR of P~ / dP~ fragment bits)
+        bool const kv_psi_only = false;
+        int const ds_key_tile_begin = 0;
+        Fp8BwdTwoAxis const panel{};
         int64_t const* const cu_padded_sq = nullptr;
         int64_t const total_padded_sq = 0;
     };
@@ -692,6 +699,9 @@ struct CollectiveMainloopBwdSm90Fp8V10 {
         float* const ptr_dbg_rows;
         float* const ptr_dbg_rowsabs;
         unsigned int* const ptr_dbg_cks;
+        bool const kv_psi_only;
+        int const ds_key_tile_begin;
+        Fp8BwdTwoAxis const panel{};
         int64_t const* const cu_padded_sq;
         int64_t const total_padded_sq;
     };
@@ -787,7 +797,8 @@ struct CollectiveMainloopBwdSm90Fp8V10 {
                 args.cu_seqlens_q, args.cu_seqlens_k, args.seqused_q, args.seqused_k,
                 tma_store_dS8, args.ptr_psi, args.nbm, args.nbn,
                 args.ptr_dltpart, args.ptr_dbg_rows, args.ptr_dbg_rowsabs,
-                args.ptr_dbg_cks, args.cu_padded_sq, args.total_padded_sq};
+                args.ptr_dbg_cks, args.kv_psi_only, args.ds_key_tile_begin, args.panel,
+                args.cu_padded_sq, args.total_padded_sq};
     }
 
     /// Issue Tma Descriptor Prefetch -- ideally from a single thread for best performance
@@ -1012,7 +1023,11 @@ struct CollectiveMainloopBwdSm90Fp8V10 {
         auto [m_block_min, m_block_max] = BlockMN_t::get_m_block_min_max(
             seqlen_info, n_block, bidb,
             params.window_size_left, params.window_size_right, 0 /*sink_token_length*/);
-        if constexpr (Is_causal || Is_local || Varlen) {
+        if constexpr (TwoAxis) {
+            m_block_min = max(m_block_min, params.panel.query_begin);
+            m_block_max = min(m_block_max, params.panel.query_begin + params.panel.query_count);
+        }
+        if constexpr (Is_causal || Is_local || Varlen || TwoAxis) {
             if (m_block_max <= m_block_min) {
                 scheduler_prefetch();
                 return;
@@ -1457,8 +1472,15 @@ struct CollectiveMainloopBwdSm90Fp8V10 {
         auto [m_block_min, m_block_max] = BlockMN_t::get_m_block_min_max(
             seqlen_info, n_block, bidb, params.window_size_left,
             params.window_size_right, 0 /*sink_token_length*/);
-        // It's possible to have m_block_max <= m_block_min. Exit early
-        if constexpr (Is_causal || Is_local || Varlen) {
+        int const query_base = TwoAxis ? params.panel.query_begin : 0;
+        bool const resume = TwoAxis && m_block_min < query_base;
+        bool const final_query_panel = !TwoAxis ||
+            query_base + params.panel.query_count >= m_block_max;
+        if constexpr (TwoAxis) {
+            m_block_min = max(m_block_min, query_base);
+            m_block_max = min(m_block_max, query_base + params.panel.query_count);
+        }
+        if constexpr (Is_causal || Is_local || Varlen || TwoAxis) {
             if (m_block_max <= m_block_min) { return false; }
         }
 
@@ -1475,6 +1497,10 @@ struct CollectiveMainloopBwdSm90Fp8V10 {
         Tensor sKt = make_tensor(make_smem_ptr(shared_storage.tensors.mainloop.smem_kt.data()), SmemLayoutKt{});
         Tensor sPt = make_tensor(make_smem_ptr(shared_storage.tensors.mainloop.smem_pt.data()), SmemLayoutPdSt{});
         Tensor sPt_pi = cute::as_position_independent_swizzle_tensor(sPt);
+        // H1a: the P~^T exchange buffer of tile m (m parity); sPt above is buffer 0.
+        auto fq8_sPt_par = [&](int m) {
+            return make_tensor(make_smem_ptr(shared_storage.tensors.mainloop.smem_pt.data() + (m & 1) * cute::cosize_v<SmemLayoutPdSt>), SmemLayoutPdSt{});
+        };
         Tensor sdS = make_tensor(make_smem_ptr(shared_storage.tensors.mainloop.smem_ds.data()), SmemLayoutPdS{});
         Tensor sdS_pi = cute::as_position_independent_swizzle_tensor(sdS);
         Tensor sdS16_pi = cute::as_position_independent_swizzle_tensor(cute::recast<uint16_t>(sdS));
@@ -1522,6 +1548,27 @@ struct CollectiveMainloopBwdSm90Fp8V10 {
         Tensor tScS_fq8 = thread_mma_SdP.partition_C(cS_fq8);
         Tensor tScS_rc = make_tensor(tScS_fq8.data(),
             flash::convert_layout_acc_rowcol</*Transposed=*/SdP_swapAB>(tScS_fq8.layout()));
+
+        // A score C word contains n0,n1 for m and m+8. The
+        // XOR-4 partner has the neighboring query row and the same keys.
+        // Under pi_m the four query codes are contiguous. Assign n0 to
+        // the even-query lane and n1 to the odd-query lane.
+        auto packed_transpose = [&](auto const& bytes, auto dst) {
+            auto words = cute::recast<uint32_t>(bytes);
+            static_assert(decltype(size(words))::value == 4);
+            unsigned const odd_row = (thread_idx >> 2) & 1;
+            unsigned const selector = odd_row ? 0x3715 : 0x6240;
+            #pragma unroll
+            for (int word = 0; word < 4; ++word) {
+                uint32_t const own = words(word);
+                uint32_t const peer = __shfl_xor_sync(0xffffffff, own, 4);
+                auto coord = tScS_fq8(4 * word);
+                int const row = int(get<0>(coord)) & ~1;
+                int const key = int(get<1>(coord)) + odd_row;
+                auto* target = reinterpret_cast<uint32_t*>(&dst(key, fq8_pi_m(row), _0{}));
+                *target = __byte_perm(own, peer, selector);
+            }
+        };
 
         R2STiledCopydQaccum r2s_tiled_copy_dQaccum;
         auto r2s_thr_copy_dQaccum = r2s_tiled_copy_dQaccum.get_thread_slice(thread_idx);
@@ -1674,9 +1721,22 @@ struct CollectiveMainloopBwdSm90Fp8V10 {
             if constexpr (kHeadDim >= 256) { return 2048 * ((i >> 2) & 7) + 128 * ((i >> 5) & 1); }
             else { return 1024 * ((i >> 2) & 15); }
         };
-        #pragma unroll
-        for (int i = 0; i < size(tdVrdV); ++i) {
-            fq8_dv_base[i & 1][(i >> 1) & 1][fq8_dv_off(i)] = 0.0f;
+        // DV4: at head_dim 256 (kHalves == 1) each thread's 64 window slots are 16 float4 groups, group g of thread t at
+        // float4 index g * NumMmaThreads + t of the overlay (a warp's 128-bit access is 512 contiguous bytes: conflict-free),
+        // so the promote / zero / read-back move 16 LDS.128 / STS.128 instead of 64 scalar accesses.  Slot i holds the
+        // same window value as before (only its smem address changes; the slots are private to the owning thread).
+        static constexpr bool kFq8Dv4 = kHeadDim >= 256;
+        static_assert(!kFq8Dv4 || decltype(size(tdVrdV))::value * NumMmaThreads == kFq8DvOverlayFloats,
+                      "delta_matching DV4: the per-thread float4 slot map must tile the smem_dv overlay exactly");
+        float4* const fq8_dv4 = reinterpret_cast<float4*>(fq8_smem_dv) + thread_idx;
+        if constexpr (kFq8Dv4) {
+            #pragma unroll
+            for (int g = 0; g < 16; ++g) { fq8_dv4[g * NumMmaThreads] = make_float4(0.0f, 0.0f, 0.0f, 0.0f); }
+        } else {
+            #pragma unroll
+            for (int i = 0; i < size(tdVrdV); ++i) {
+                fq8_dv_base[i & 1][(i >> 1) & 1][fq8_dv_off(i)] = 0.0f;
+            }
         }
 
         cutlass::ConsumerToken barrier_token = static_cast<cutlass::BarrierStatus>(shared_storage.pipelines.barrier_KV.try_wait(work_idx % 2));
@@ -1723,6 +1783,10 @@ struct CollectiveMainloopBwdSm90Fp8V10 {
         int32_t const fq8_total_tiles_ds8 = Varlen
             ? int32_t(int64_t(get<2>(params.shape_Q)) * fq8_total_tiles_per_head)
             : 0;
+        // PSIROW: this CTA's psi column (bh, :, n_block); tile m_block's entry is m_block * (Varlen ? fq8_nbn_seq : nbn) further.
+        float* const fq8_psi_row = Varlen
+            ? (params.ptr_psi + fq8_tile_base_seq + n_block)
+            : (params.ptr_psi + int64_t(fq8_bh) * params.nbm * params.nbn + (n_block - params.ds_key_tile_begin));
         // ## FQ8-V9: software-pipeline the per-m-block scale loads (global
         // scalar fetches were a top long-scoreboard source).
         // ## Delta-Matching-128: the Q/dO scale block index of an m-block (m-block at d256; m-block / 2 at hd128).
@@ -1751,7 +1815,29 @@ struct CollectiveMainloopBwdSm90Fp8V10 {
         // M2/M3's, so the psi field and dS' codes pass 2 consumes are
         // byte-identical (the M4 dq-bitwise guarantee).
         float fq8_g_max = 0.0f;
-        float* fq8_psired = shared_storage.tensors.mainloop.smem_psired.data();
+        int64_t carry_index = 0;
+        if constexpr (TwoAxis) {
+            carry_index = int64_t(fq8_bh) * params.nbn + n_block - params.ds_key_tile_begin;
+            if (resume) {
+                auto const* dk_saved = reinterpret_cast<float4 const*>(params.panel.dk)
+                    + carry_index * (kFq8DvOverlayFloats / 4) + thread_idx;
+                auto const* dv_saved = reinterpret_cast<float4 const*>(params.panel.dv)
+                    + carry_index * (kFq8DvOverlayFloats / 4) + thread_idx;
+                #pragma unroll
+                for (int g = 0; g < 16; ++g) {
+                    int const slot = g * NumMmaThreads;
+                    float4 const dk = dk_saved[slot];
+                    tdKrdK(4 * g + 0) = dk.x; tdKrdK(4 * g + 1) = dk.y;
+                    tdKrdK(4 * g + 2) = dk.z; tdKrdK(4 * g + 3) = dk.w;
+                    fq8_dv4[slot] = dv_saved[slot];
+                }
+                auto const bases = reinterpret_cast<float2 const*>(params.panel.bases)
+                    [carry_index * NumMmaWarpGroups + warp_group_idx];
+                fq8_g_max = bases.x;
+                fq8_f_prev = bases.y;
+            }
+        }
+        float* fq8_psired = shared_storage.pipelines.smem_psired.data();
         static constexpr float kFq8MoE = 8.0f;          // log2(2^8)
         static constexpr float kFq8MoInv = 1.0f / 256.0f;
         // ## FP11-M4: dK promotion window length in m-tiles.  PINNED at 8
@@ -1904,6 +1990,14 @@ struct CollectiveMainloopBwdSm90Fp8V10 {
             // ## FP11-M17 GT: the dP gemm (raw dO's only reader) has retired and
             // dPsum was copied to registers above: release raw dO now.
             pipeline_do.consumer_release(smem_pipe_read_do_cur);
+            // EARLY dV window rescale (v10 sequence, moved before the dV issue at the psi barrier): placed where no
+            // wgmma is outstanding (touching a GMMA accumulator with S / dP in flight makes ptxas inject a full
+            // wgmma wait, serializing S retire behind dP).  Same multiplies, same values.
+            float const fq8_f_cur = kFq8MoInv * fq8_do8sc;
+            float const fq8_rf = fq8_clamp_ratio(fq8_f_prev / fq8_f_cur);
+            #pragma unroll
+            for (int i = 0; i < size(tdVrdV); ++i) { tdVrdV(i) *= fq8_rf; }
+            fq8_f_prev = fq8_f_cur;
             // Reshape tdPrdP from ((2, 2, V), MMA_N, MMA_M) to (nrow=(2, V, MMA_M), ncol=(2, MMA_N))
             Tensor dS = make_tensor(tdPrdP.data(), scores.layout());
 #ifdef FA3FP11_DBG
@@ -1985,6 +2079,29 @@ struct CollectiveMainloopBwdSm90Fp8V10 {
                 }
             }
 #endif
+            // H1a: P~ codes and their transposed exchange (buffer m & 1) BEFORE the psi barrier, so dV = P~^T dO can be
+            // issued right after it (dV does not depend on psi).  Buffer m & 1 was last read by tile m - 2's dV gemms,
+            // which both warpgroups retired before reaching tile m - 1's psi barrier.
+            static_assert((kAbl & 2) == 0, "delta_matching H1a: the P~^T exchange is published by the psi barrier");
+            Tensor rP = make_tensor_like<Element>(tSrS);
+            flash::convert_type_out(tSrS, rP);
+            Tensor rP_rc = make_tensor(rP.data(), scores.layout());
+            Tensor sPt_cur = fq8_sPt_par(m_block);
+            if constexpr (!(kAbl & 4)) {
+            Tensor sPt_cur_pi = cute::as_position_independent_swizzle_tensor(sPt_cur);
+            if constexpr (PackedExchange) {
+                packed_transpose(rP, sPt_cur_pi);
+            } else {
+                #pragma unroll
+                for (int mi = 0; mi < size<0>(rP_rc); ++mi) {
+                    #pragma unroll
+                    for (int ni = 0; ni < size<1>(rP_rc); ++ni) {
+                        auto crd = tScS_rc(mi, ni);
+                        sPt_cur_pi(get<1>(crd), fq8_pi_m(get<0>(crd)), _0{}) = rP_rc(mi, ni);
+                    }
+                }
+            }
+            }
             if constexpr (!(kAbl & 32)) {
             #pragma unroll
             for (int mi = 0; mi < size<0>(dS); ++mi) {
@@ -2030,13 +2147,37 @@ struct CollectiveMainloopBwdSm90Fp8V10 {
             if constexpr (!(kAbl & 2)) {
             int const fq8_warp = thread_idx / cutlass::NumThreadsPerWarp;   // 0..7 over MMA threads
             if ((thread_idx % cutlass::NumThreadsPerWarp) == 0) { fq8_psired[fq8_warp] = fq8_amax; }
+            // MERGED PdS barrier: the previous tile's dS' tile store is drained before the psi barrier, and every
+            // thread reaches the psi barrier only after its previous tile's dV / dK gemms retired (the loop tail's
+            // wait<0>), so the psi barrier also frees sPt / sdSt / sdS for this tile's exchange stores.
+            // WAITALL: every thread executes the bulk-store drain (a no-op for the threads that issued none), so warp 0
+            // no longer diverges into a BSSY/BSYNC region right before the fence and the psi barrier.
+            if constexpr (kStages_dS == 1 && !(kAbl & 4)) { cute::tma_store_wait<0>(); }
             cutlass::arch::fence_view_async_shared();
             // ## FQ8-V8: psi gets its OWN barrier id (dQEmptyWG3, unused at 2 WGs);
             // v1 borrowed dQEmptyWG1 which the TMA-dQ protocol now owns.
             cutlass::arch::NamedBarrier::sync(NumMmaThreads, static_cast<uint32_t>(BwdNamedBarriers::dQEmptyWG3) /*id: free at 2 WGs*/);
-            #pragma unroll
-            for (int w = 0; w < NumMmaThreads / cutlass::NumThreadsPerWarp; ++w) {
-                fq8_amax = fmaxf(fq8_amax, fq8_psired[w]);
+            // H1a: both warpgroups' P~^T halves are published (fence + psi barrier): issue dV now, so it flies under the
+            // psi / dS' conversion / exchange stores / PdS barrier below.  Same operands, same accumulator, same order.
+            if constexpr (!(kAbl & 256)) { consumer_wait(pipeline_dot, smem_pipe_read_dot); }
+            if constexpr (!(kAbl & 1)) {
+            Tensor tdVrPt = mma_partition_fragment_AB</*A=*/!dKV_swapAB>(wg_mma_dKV, sPt_cur);
+            flash::gemm</*zero_init=*/false, /*wg_wait=*/-1, /*SwapAB=*/dKV_swapAB>(tiled_mma_dKV, tdVrPt(_, _, _, _0{}), tdVrdO(_, _, _, smem_pipe_read_dot.index()), tdVrdV);
+            }
+            // PSITREE: the joint max as a balanced tree over the 8 slots (the own warp's value is one of them).  The
+            // operands are non-negative, non-NaN floats (fmaxf from +0 over |dS| drops NaN), so any max order returns
+            // the same bits: depth 3 instead of a 9-long serial chain before psi.
+            {
+                constexpr int kFq8W = NumMmaThreads / cutlass::NumThreadsPerWarp;
+                float fq8_r[kFq8W];
+                #pragma unroll
+                for (int w = 0; w < kFq8W; ++w) { fq8_r[w] = fq8_psired[w]; }
+                #pragma unroll
+                for (int st = 1; st < kFq8W; st *= 2) {
+                    #pragma unroll
+                    for (int w = 0; w + st < kFq8W; w += 2 * st) { fq8_r[w] = fmaxf(fq8_r[w], fq8_r[w + st]); }
+                }
+                fq8_amax = fq8_r[0];
             }
             }   // kAbl & 2
             // ## FP11-F2 (psi-floor repair): a tile whose |dS| amax sits below the
@@ -2072,36 +2213,13 @@ struct CollectiveMainloopBwdSm90Fp8V10 {
             float const fq8_psi_inv = fq8_tile_zero ? 0.0f : 1.0f / fq8_psi;
             // ## V10 (split bwd): publish this tile's psi for pass 2 (0.0f = the
             // FP11-F2 zero-tile sentinel).
-            if (thread_idx == 0) {
-                int64_t const fq8_tile_idx = Varlen
-                    ? (fq8_tile_base_seq + int64_t(m_block) * fq8_nbn_seq + n_block)
-                    : ((int64_t(fq8_bh) * params.nbm + m_block) * params.nbn + n_block);
-                params.ptr_psi[fq8_tile_idx] = fq8_tile_zero ? 0.0f : fq8_psi;
-            }
+            // (PSISTG: thread 0 stores psi with the dS' tile store after the PdS barrier, not between the exchange stores)
 
             // ## FQ8: P-hat codes = e4m3(2^8 * P) (scores already carry 2^8; the
             // e4m3 satfinite converter matches the reference rounding).  P-hat is
             // consumed ONLY transposed (dV's A operand): scatter bytes straight
             // into the (n, m) exchange.
-            Tensor rP = make_tensor_like<Element>(tSrS);
-            flash::convert_type_out(tSrS, rP);
-            Tensor rP_rc = make_tensor(rP.data(), scores.layout());
-            if constexpr (kStages_dS == 1 && !(kAbl & 4)) {
-                // ## V10: the async dS8 tile-store must retire before this
-                // iteration's stores overwrite sdS (barrier orders everyone
-                // behind the issuing thread's wait).
-                if (thread_idx == 0) { cute::tma_store_wait<0>(); }
-                cutlass::arch::NamedBarrier::sync(NumMmaThreads, static_cast<uint32_t>(BwdNamedBarriers::PdS) /*id*/);
-            }
             if constexpr (!(kAbl & 4)) {
-            #pragma unroll
-            for (int mi = 0; mi < size<0>(rP_rc); ++mi) {
-                #pragma unroll
-                for (int ni = 0; ni < size<1>(rP_rc); ++ni) {
-                    auto crd = tScS_rc(mi, ni);
-                    sPt_pi(get<1>(crd), fq8_pi_m(get<0>(crd)), _0{}) = rP_rc(mi, ni);
-                }
-            }
             // ## FQ8: dS8 codes = e4m3(dS/psi) (identical to the reference: the 2^8
             // factor cancels between dS and psi).  Natural (m, n) tile: packed u16
             // PAIR stores (the C fragment's even/odd columns are byte-adjacent);
@@ -2122,10 +2240,15 @@ struct CollectiveMainloopBwdSm90Fp8V10 {
                         uint16_t(rdS_rc(mi, ni).storage)
                         | (uint16_t(rdS_rc(mi, ni + 1).storage) << 8);
                     sdS16_pi(get<0>(crd), get<1>(crd) / 2, _0{}) = fq8_pack;
-                    auto crd1 = tScS_rc(mi, ni + 1);
-                    sdSt_pi(get<1>(crd), fq8_pi_m(get<0>(crd)), _0{}) = rdS_rc(mi, ni);
-                    sdSt_pi(get<1>(crd1), fq8_pi_m(get<0>(crd1)), _0{}) = rdS_rc(mi, ni + 1);
+                    if constexpr (!PackedExchange) {
+                        auto crd1 = tScS_rc(mi, ni + 1);
+                        sdSt_pi(get<1>(crd), fq8_pi_m(get<0>(crd)), _0{}) = rdS_rc(mi, ni);
+                        sdSt_pi(get<1>(crd1), fq8_pi_m(get<0>(crd1)), _0{}) = rdS_rc(mi, ni + 1);
+                    }
                 }
+            }
+            if constexpr (PackedExchange) {
+                packed_transpose(rdS, sdSt_pi);
             }
             }   // kAbl & 4 (exchange stores)
 
@@ -2153,7 +2276,7 @@ struct CollectiveMainloopBwdSm90Fp8V10 {
                     // natural dS' codes (sdS is otherwise dead: the dQ gemm
                     // was its only consumer).  Drained at the next
                     // iteration's PdS wait.
-                    if (!(kAbl & 4) && thread_idx == 0) {
+                    if (!(kAbl & 4) && thread_idx == 0 && !params.kv_psi_only) {
                         auto blk_tma_dS8 = params.tma_store_dS8.get_slice(_0{});
                         Tensor tdS8s = blk_tma_dS8.partition_S(sdS(_, _, _0{}));
                         if constexpr (Varlen) {
@@ -2167,22 +2290,24 @@ struct CollectiveMainloopBwdSm90Fp8V10 {
                             Tensor mdS8 = params.tma_store_dS8.get_tma_tensor(
                                 make_shape(Int<kBlockM>{}, Int<kBlockN>{}, params.nbn, params.nbm,
                                            params.num_batch * get<2>(params.shape_Q)));
-                            Tensor gdS8 = mdS8(_, _, n_block, m_block, fq8_bh);
+                            Tensor gdS8 = mdS8(_, _, n_block - params.ds_key_tile_begin, m_block - query_base, fq8_bh);
                             Tensor tdS8g = blk_tma_dS8.partition_D(gdS8);
                             cute::copy(params.tma_store_dS8, tdS8s, tdS8g);
                         }
                         cute::tma_store_arrive();
+                    }
+                    // PSISTG: this tile's psi for pass 2 (0.0f = the FP11-F2 zero-tile sentinel), same value, stored next to the
+                    // dS' tile store instead of between the exchange stores before the PdS barrier.
+                    if (thread_idx == 0) {
+                        int64_t const fq8_psi_stride = Varlen ? fq8_nbn_seq : params.nbn;
+                        fq8_psi_row[int64_t(m_block - query_base) * fq8_psi_stride] = fq8_tile_zero ? 0.0f : fq8_psi;
                     }
                     // ## FP11-M4: in-window dV rescale = the v10 sequence
                     // VERBATIM (the window fragment was re-zeroed at the last
                     // boundary, so a window's first tile rescales exact
                     // zeros: value-identical to a zero_init chain start, and
                     // the tile body stays branch-free).
-                    float const fq8_f_cur = kFq8MoInv * fq8_do8sc;
-                    float const fq8_rf = fq8_clamp_ratio(fq8_f_prev / fq8_f_cur);
-                    #pragma unroll
-                    for (int i = 0; i < size(tdVrdV); ++i) { tdVrdV(i) *= fq8_rf; }
-                    fq8_f_prev = fq8_f_cur;
+                    // (the dV window rescale moved to the S-retire bubble: H1a)
                     // ## FP11-F2 + M4: a zero tile (psi-floor sentinel, see
                     // the psi site above) contributes exact zeros: its dS'
                     // codes are all zero, so its dK temp gemm below produces
@@ -2210,8 +2335,6 @@ struct CollectiveMainloopBwdSm90Fp8V10 {
                     Tensor tdQrdS_cur = tdQrdS(_, _, _, cute::conditional_return<kStages_dS==1>(_0{}, smem_pipe_read.index()));
                     static_assert(decltype(size<2>(tdQrK))::value == kBlockN / 32,
                                   "delta_matching: dQ contraction must be kBlockN/32 fp8 k-atoms");
-                    Tensor tdVrPt = mma_partition_fragment_AB</*A=*/!dKV_swapAB>(wg_mma_dKV, sPt);
-                    Tensor tdVrPt_cur = tdVrPt(_, _, _, _0{});
                     Tensor tdKrdS = mma_partition_fragment_AB</*A=*/!dKV_swapAB>(wg_mma_dKV, sdSt);
                     Tensor tdKrdS_cur = tdKrdS(_, _, _, _0{});
 
@@ -2222,12 +2345,7 @@ struct CollectiveMainloopBwdSm90Fp8V10 {
                     // the dP gemm (raw dO's only MMA reader) retired at the dS
                     // stage: release raw dO here so the 1-stage refill starts a
                     // dV-gemm earlier.
-                    if constexpr (!(kAbl & 256)) { consumer_wait(pipeline_dot, smem_pipe_read_dot); }
-                    // ## FP11-M16 DO2: the transposed twin is indexed by ITS pipeline's
-                    // stage (1 stage under DO2; equal to the raw index in the M10 config).
-                    if constexpr (!(kAbl & 1)) {
-                    flash::gemm</*zero_init=*/false, /*wg_wait=*/-1, /*SwapAB=*/dKV_swapAB>(tiled_mma_dKV, tdVrPt_cur, tdVrdO(_, _, _, smem_pipe_read_dot.index()), tdVrdV);
-                    }
+                    // (H1a: the dot wait and the dV gemm were issued right after the psi barrier.)
                     // ## FQ8-V9: sQt is produced by the transpose warps.  The qt
                     // wait proves the transposer is done with raw q, and the S gemm
                     // (raw q's only MMA reader) retired at softmax: release raw q
@@ -2309,11 +2427,34 @@ struct CollectiveMainloopBwdSm90Fp8V10 {
             // overlaps the next tile's TMA waits.
             if ((m_block & (kFq8PromoteTiles - 1)) == kFq8PromoteTiles - 1
                     || m_block == m_block_max - 1) {
+                // PROMOTEBATCH: all 64 slot loads first (the dK temp is dead here), then the 64 FMAs and stores, so the
+                // LDS latency is paid once instead of per short dependent group.  Same fmaf per element.
+                static_assert(decltype(size(tdVrdV))::value == 64, "delta_matching PROMOTEBATCH: 64 dV values per thread");
+                if constexpr (kFq8Dv4) {
+                    // DV4: 16 LDS.128 first, then per group 4 fmaf + one STS.128 (same fmaf per element as before).
+                    float4 fq8_pv4[16];
+                    #pragma unroll
+                    for (int g = 0; g < 16; ++g) { fq8_pv4[g] = fq8_dv4[g * NumMmaThreads]; }
+                    #pragma unroll
+                    for (int g = 0; g < 16; ++g) {
+                        float4 fq8_o;
+                        fq8_o.x = fmaf(tdVrdV(4 * g + 0), fq8_f_prev, fq8_pv4[g].x);
+                        fq8_o.y = fmaf(tdVrdV(4 * g + 1), fq8_f_prev, fq8_pv4[g].y);
+                        fq8_o.z = fmaf(tdVrdV(4 * g + 2), fq8_f_prev, fq8_pv4[g].z);
+                        fq8_o.w = fmaf(tdVrdV(4 * g + 3), fq8_f_prev, fq8_pv4[g].w);
+                        fq8_dv4[g * NumMmaThreads] = fq8_o;
+                    }
+                    #pragma unroll
+                    for (int i = 0; i < 64; ++i) { tdVrdV(i) = 0.0f; }
+                } else {
+                float fq8_pv[64];
                 #pragma unroll
-                for (int i = 0; i < size(tdVrdV); ++i) {
-                    float* const slot = fq8_dv_base[i & 1][(i >> 1) & 1] + fq8_dv_off(i);
-                    *slot = fmaf(tdVrdV(i), fq8_f_prev, *slot);
+                for (int i = 0; i < 64; ++i) { fq8_pv[i] = fq8_dv_base[i & 1][(i >> 1) & 1][fq8_dv_off(i)]; }
+                #pragma unroll
+                for (int i = 0; i < 64; ++i) {
+                    fq8_dv_base[i & 1][(i >> 1) & 1][fq8_dv_off(i)] = fmaf(tdVrdV(i), fq8_f_prev, fq8_pv[i]);
                     tdVrdV(i) = 0.0f;
+                }
                 }
             }
         };
@@ -2447,7 +2588,7 @@ struct CollectiveMainloopBwdSm90Fp8V10 {
                 if (thread_idx == 0) {
                     int64_t const fq8_tile_idx = Varlen
                         ? (fq8_tile_base_seq + int64_t(m64) * fq8_nbn_seq + n_block)
-                        : ((int64_t(fq8_bh) * params.nbm + m64) * params.nbn + n_block);
+                        : ((int64_t(fq8_bh) * params.nbm + m64 - query_base) * params.nbn + n_block - params.ds_key_tile_begin);
                     params.ptr_psi[fq8_tile_idx] = fq8_tile_zero ? 0.0f : fq8_psi;
                 }
                 Tensor rP = make_tensor_like<Element>(tSrS);
@@ -2484,7 +2625,7 @@ struct CollectiveMainloopBwdSm90Fp8V10 {
                 }
                 cutlass::arch::fence_view_async_shared();
                 cutlass::arch::NamedBarrier::sync(NumMmaThreads, static_cast<uint32_t>(BwdNamedBarriers::PdS) /*id*/);
-                if (thread_idx == 0) {
+                if (thread_idx == 0 && !params.kv_psi_only) {
                     auto blk_tma_dS8 = params.tma_store_dS8.get_slice(_0{});
                     Tensor tdS8s = blk_tma_dS8.partition_S(sdS(_, _, _0{}));
                     if constexpr (Varlen) {
@@ -2498,7 +2639,7 @@ struct CollectiveMainloopBwdSm90Fp8V10 {
                         Tensor mdS8 = params.tma_store_dS8.get_tma_tensor(
                             make_shape(Int<kBlockMh>{}, Int<kBlockN>{}, params.nbn, params.nbm,
                                        params.num_batch * get<2>(params.shape_Q)));
-                        Tensor gdS8 = mdS8(_, _, n_block, m64, fq8_bh);
+                        Tensor gdS8 = mdS8(_, _, n_block - params.ds_key_tile_begin, m64 - query_base, fq8_bh);
                         Tensor tdS8g = blk_tma_dS8.partition_D(gdS8);
                         cute::copy(params.tma_store_dS8, tdS8s, tdS8g);
                     }
@@ -2613,6 +2754,28 @@ struct CollectiveMainloopBwdSm90Fp8V10 {
         // (kernel exit must not race the bulk store; non-issuing threads
         // return immediately).
         cute::tma_store_wait<0>();
+        if constexpr (TwoAxis) {
+            if (!final_query_panel) {
+                auto* dk_saved = reinterpret_cast<float4*>(params.panel.dk)
+                    + carry_index * (kFq8DvOverlayFloats / 4) + thread_idx;
+                auto* dv_saved = reinterpret_cast<float4*>(params.panel.dv)
+                    + carry_index * (kFq8DvOverlayFloats / 4) + thread_idx;
+                #pragma unroll
+                for (int g = 0; g < 16; ++g) {
+                    int const slot = g * NumMmaThreads;
+                    dk_saved[slot] = make_float4(tdKrdK(4 * g + 0), tdKrdK(4 * g + 1),
+                                                 tdKrdK(4 * g + 2), tdKrdK(4 * g + 3));
+                    dv_saved[slot] = fq8_dv4[slot];
+                }
+                if (thread_idx % cutlass::NumThreadsPerWarpGroup == 0) {
+                    reinterpret_cast<float2*>(params.panel.bases)
+                        [carry_index * NumMmaWarpGroups + warp_group_idx] = make_float2(fq8_g_max, fq8_f_prev);
+                }
+                if constexpr (Q_dO_same_stages) { smem_pipe_read_do = smem_pipe_read; }
+                ++work_idx;
+                return true;
+            }
+        }
 
         // ## FP11-M4: the persistent accumulators already hold TRUE-unit
         // gradients (dK: each tile's g basis folded at its per-tile fold;
@@ -2646,9 +2809,17 @@ struct CollectiveMainloopBwdSm90Fp8V10 {
         // and the epilogue's smem staging window (the first 64 KB of the
         // TensorStorage union) does not overlap this member (see the overlay
         // comment at the mainloop entry).
-        #pragma unroll
-        for (int i = 0; i < size(tdVrdV); ++i) {
-            tdVrdV(i) = fq8_dv_base[i & 1][(i >> 1) & 1][fq8_dv_off(i)];
+        if constexpr (kFq8Dv4) {
+            #pragma unroll
+            for (int g = 0; g < 16; ++g) {
+                float4 const fq8_v = fq8_dv4[g * NumMmaThreads];
+                tdVrdV(4 * g + 0) = fq8_v.x; tdVrdV(4 * g + 1) = fq8_v.y; tdVrdV(4 * g + 2) = fq8_v.z; tdVrdV(4 * g + 3) = fq8_v.w;
+            }
+        } else {
+            #pragma unroll
+            for (int i = 0; i < size(tdVrdV); ++i) {
+                tdVrdV(i) = fq8_dv_base[i & 1][(i >> 1) & 1][fq8_dv_off(i)];
+            }
         }
 
         if constexpr (Q_dO_same_stages) { smem_pipe_read_do = smem_pipe_read; }

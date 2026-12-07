@@ -47,7 +47,8 @@ using namespace cute;
 // configuration verbatim (kBlockM 64, kBlockN 64); hd128 = kBlockM 64, kBlockN 128 (FA3's own hd128 bwd tile; each
 // MMA warpgroup owns a 64-key scale group), pass 2 = fq8_dq_pass2_hd128.h.
 // ## Delta-Matching-128 v2 (M20) P1-R launch: the RS pass 1 at hd128 (kBlockM 64, kBlockN 128) + the unchanged pass 2.
-template <bool Is_causal>
+template <bool Is_causal, bool QueryBanded = false, bool TwoAxis = false,
+          bool ProducerStats = false, bool SplitDOt = false, bool AlignedClamp = false>
 void run_flash_bwd_fp11r_hd128(Flash_bwd_fp8_params &params, cudaStream_t stream) {
     using Element = cutlass::float_e4m3_t;
     using ElementOut = cutlass::bfloat16_t;
@@ -61,7 +62,12 @@ void run_flash_bwd_fp11r_hd128(Flash_bwd_fp8_params &params, cudaStream_t stream
     int const seqlen_q_rounded = params.seqlen_q_rounded;
     using TileShape_MNK = cute::Shape<Int<kBlockM>, Int<kBlockN>, Int<kHeadDim>>;
     using ClusterShape = cute::Shape<_1, Int<1>, _1>;
-    using CollectiveMainloop = flash::CollectiveMainloopBwdSm90Fp8R<FA3FP11_HD128_QST, FA3FP11_HD128_DOST, FA3FP11_HD128_DOTST, Is_causal>;
+    using BaseMainloop = flash::CollectiveMainloopBwdSm90Fp8R<
+        FA3FP11_HD128_QST, FA3FP11_HD128_DOST, FA3FP11_HD128_DOTST, Is_causal, QueryBanded, TwoAxis, ProducerStats>;
+    using LoaderMainloop = std::conditional_t<SplitDOt,
+        flash::CollectiveMainloopBwdSm90Fp8RDotLoader<BaseMainloop>, BaseMainloop>;
+    using CollectiveMainloop = std::conditional_t<AlignedClamp,
+        flash::CollectiveMainloopBwdSm90Fp8RAlignedClamp<LoaderMainloop>, LoaderMainloop>;
     using CollectiveEpilogue = flash::CollectiveEpilogueBwd<
         TileShape_MNK, ElementOut, ArchTag, CollectiveMainloop::NumMmaThreads,
         false /*Varlen*/, false /*dKV_swapAB*/, 1 /*AtomLayoutKdKV = NumMmaWarpGroups / AtomLayoutNdKV*/>;
@@ -97,13 +103,13 @@ void run_flash_bwd_fp11r_hd128(Flash_bwd_fp8_params &params, cudaStream_t stream
 #endif
         static_cast<Element const*>(params.qt_ptr),
         {params.d, seqlen_q, params.h, params.b},
-        {int64_t(seqlen_q), _1{}, int64_t(params.d) * seqlen_q, int64_t(params.d) * seqlen_q * params.h},
+        {params.qt_d_stride, _1{}, params.qt_head_stride, params.qt_batch_stride},   // ## CP ring: explicit twin strides
         static_cast<Element const*>(params.kt_ptr),
         {params.d, seqlen_k, params.h_k, params.b},
-        {int64_t(seqlen_k), _1{}, int64_t(params.d) * seqlen_k, int64_t(params.d) * seqlen_k * params.h_k},
+        {params.kt_d_stride, _1{}, params.kt_head_stride, params.kt_batch_stride},
         static_cast<Element const*>(params.dot_ptr),
         {params.dv, seqlen_q, params.h, params.b},
-        {int64_t(seqlen_q), _1{}, int64_t(params.dv) * seqlen_q, int64_t(params.dv) * seqlen_q * params.h},
+        {params.dot_d_stride, _1{}, params.dot_head_stride, params.dot_batch_stride},
         params.q8s_ptr, params.k8s_ptr, params.v8s_ptr, params.do8s_ptr,
         params.nblk_q, params.nblk_k,
         static_cast<ElementAccum*>(params.dq_accum_ptr),
@@ -121,9 +127,10 @@ void run_flash_bwd_fp11r_hd128(Flash_bwd_fp8_params &params, cudaStream_t stream
         params.dq_semaphore,
         params.cu_seqlens_q, params.cu_seqlens_k, params.seqused_q, params.seqused_k,
         static_cast<Element*>(params.ds8_ptr), params.psi_ptr,
-        cute::ceil_div(params.seqlen_q, kBlockM), cute::ceil_div(params.seqlen_k, kBlockN),
+        QueryBanded ? params.query_band.count : cute::ceil_div(params.seqlen_q, kBlockM),
+        QueryBanded ? params.query_band.key_tiles : cute::ceil_div(params.seqlen_k, kBlockN),
         params.dlt_part_ptr, params.dbg_rows_ptr, params.dbg_rowsabs_ptr,
-        params.dbg_cks_ptr
+        params.dbg_cks_ptr, params.kv_psi_only, params.query_band
     };
     typename CollectiveEpilogue::Arguments epilogue_args {
         static_cast<ElementOut*>(params.dk_ptr),
@@ -134,7 +141,11 @@ void run_flash_bwd_fp11r_hd128(Flash_bwd_fp8_params &params, cudaStream_t stream
         {params.dv_row_stride, _1{}, params.dv_head_stride, params.dv_batch_stride},
         params.b, params.h, params.dk_semaphore, params.dv_semaphore, params.cu_seqlens_k, params.seqused_k,
     };
-    int num_blocks_n = cutlass::ceil_div(params.seqlen_k, get<1>(TileShape_MNK{}));
+    int num_blocks_n = QueryBanded ? params.query_band.key_tiles : cutlass::ceil_div(params.seqlen_k, get<1>(TileShape_MNK{}));
+    if constexpr (TwoAxis && Is_causal) {
+        int const key_limit = (params.query_band.begin + params.query_band.count + 1) / 2;
+        num_blocks_n = std::min(num_blocks_n, key_limit - params.query_band.key_begin);
+    }
     num_blocks_n = cutlass::round_up(num_blocks_n, size<1>(ClusterShape{}));
     typename flash::TileSchedulerArguments scheduler_args {
         num_blocks_n, params.h, params.b, 1 /*num_splits*/,
@@ -161,11 +172,11 @@ void run_flash_bwd_fp11r_hd128(Flash_bwd_fp8_params &params, cudaStream_t stream
         cudaError_t e_ = cudaGetLastError();
         fprintf(stderr, "[delta_matching hd128] post-launch cudaGetLastError: %s\n", cudaGetErrorString(e_));
     }
-    run_fq8_dq_pass2_fp11_d128<Is_causal>(params, stream);   // pass 2 unchanged (the same dS' tiles + psi contract)
+    if (!params.kv_psi_only) { run_fq8_dq_pass2_fp11_d128<Is_causal, QueryBanded, TwoAxis>(params, stream); }
 }
 
 
-template <bool Is_causal, int kHeadDim_>
+template <bool Is_causal, int kHeadDim_, bool TwoAxis = false, bool PackedExchange = false>
 void run_flash_bwd_fp11_impl(Flash_bwd_fp8_params &params, cudaStream_t stream) {
     if constexpr (kHeadDim_ < 256) { run_flash_bwd_fp11r_hd128<Is_causal>(params, stream); return; }   // ## M20 P1-R
     using Element = cutlass::float_e4m3_t;
@@ -202,7 +213,7 @@ void run_flash_bwd_fp11_impl(Flash_bwd_fp8_params &params, cudaStream_t stream) 
         Stages, Stages_dO, Stages_dS, ClusterShape, TileShape_MNK, Element, ElementAccum, ArchTag,
         Is_causal, false /*Is_local*/, false /*Has_softcap*/, false /*Varlen*/, false /*Deterministic*/,
         false /*SdP_swapAB*/, true /*dKV_swapAB*/, true /*dQ_swapAB*/,
-        2 /*NumMmaWarpGroups*/, 1, 1, 1, false /*V_in_regs*/>;
+        2 /*NumMmaWarpGroups*/, 1, 1, 1, false /*V_in_regs*/, false /*DeltaPass0*/, TwoAxis, PackedExchange>;
     using CollectiveEpilogue = flash::CollectiveEpilogueBwd<
         TileShape_MNK, ElementOut, ArchTag, CollectiveMainloop::NumMmaThreads,
         false /*Varlen*/, true /*dKV_swapAB*/, 2 /*AtomLayoutKdKV-ish*/>;
@@ -227,16 +238,17 @@ void run_flash_bwd_fp11_impl(Flash_bwd_fp8_params &params, cudaStream_t stream) 
         static_cast<Element const*>(params.do_ptr),
         {seqlen_q, params.dv, params.h, params.b},  // shape_dO
         {params.do_row_stride, _1{}, params.do_head_stride, params.do_batch_stride},
-        // ## FQ8 twins: [d, seq, head, batch], seq-contiguous ([BH, D, N] tensors).
+        // ## FQ8 twins: [d, seq, head, batch], seq-contiguous.  Explicit twin strides (CP ring: strided half / wire-buffer
+        // views); a contiguous [BH, D, N] tensor gives exactly the former {seq, 1, d seq, d seq h} values.
         static_cast<Element const*>(params.qt_ptr),
         {params.d, seqlen_q, params.h, params.b},   // shape_Qt
-        {int64_t(seqlen_q), _1{}, int64_t(params.d) * seqlen_q, int64_t(params.d) * seqlen_q * params.h},
+        {params.qt_d_stride, _1{}, params.qt_head_stride, params.qt_batch_stride},
         static_cast<Element const*>(params.kt_ptr),
         {params.d, seqlen_k, params.h_k, params.b},  // shape_Kt
-        {int64_t(seqlen_k), _1{}, int64_t(params.d) * seqlen_k, int64_t(params.d) * seqlen_k * params.h_k},
+        {params.kt_d_stride, _1{}, params.kt_head_stride, params.kt_batch_stride},
         static_cast<Element const*>(params.dot_ptr),
         {params.dv, seqlen_q, params.h, params.b},  // shape_dOt
-        {int64_t(seqlen_q), _1{}, int64_t(params.dv) * seqlen_q, int64_t(params.dv) * seqlen_q * params.h},
+        {params.dot_d_stride, _1{}, params.dot_head_stride, params.dot_batch_stride},
         params.q8s_ptr, params.k8s_ptr, params.v8s_ptr, params.do8s_ptr,
         params.nblk_q, params.nblk_k,
         static_cast<ElementAccum*>(params.dq_accum_ptr),
@@ -255,10 +267,11 @@ void run_flash_bwd_fp11_impl(Flash_bwd_fp8_params &params, cudaStream_t stream) 
         params.dq_semaphore,
         params.cu_seqlens_q, params.cu_seqlens_k, params.seqused_q, params.seqused_k,
         static_cast<Element*>(params.ds8_ptr), params.psi_ptr,
-        cute::ceil_div(params.seqlen_q, CollectiveMainloop::kBlockMh), cute::ceil_div(params.seqlen_k, kBlockN),   // nbm counts the 64-row dS' / psi tiles
+        TwoAxis ? params.panel.query_count : cute::ceil_div(params.seqlen_q, CollectiveMainloop::kBlockMh),
+        params.ds_key_tile_count > 0 ? params.ds_key_tile_count : cute::ceil_div(params.seqlen_k, kBlockN),
         // ## FP11-M5: pass-0 partial ptr (null in pass 1) + DBG-only slots.
         params.dlt_part_ptr, params.dbg_rows_ptr, params.dbg_rowsabs_ptr,
-        params.dbg_cks_ptr
+        params.dbg_cks_ptr, params.kv_psi_only, params.ds_key_tile_begin, params.panel
     };
     typename CollectiveEpilogue::Arguments epilogue_args {
         static_cast<ElementOut*>(params.dk_ptr),
@@ -275,7 +288,8 @@ void run_flash_bwd_fp11_impl(Flash_bwd_fp8_params &params, cudaStream_t stream) 
         params.seqused_k,
     };
 
-    int num_blocks_n = cutlass::ceil_div(params.seqlen_k, get<1>(TileShape_MNK{}));
+    int num_blocks_n = params.ds_key_tile_count > 0 ? params.ds_key_tile_count
+        : cutlass::ceil_div(params.seqlen_k, get<1>(TileShape_MNK{}));
     num_blocks_n = cutlass::round_up(num_blocks_n, size<1>(ClusterShape{}));
     typename flash::TileSchedulerArguments scheduler_args {
         num_blocks_n, params.h, params.b, 1 /*num_splits*/,
@@ -309,8 +323,9 @@ void run_flash_bwd_fp11_impl(Flash_bwd_fp8_params &params, cudaStream_t stream) 
 
     // ## V10 (split bwd): pass 2 = the block-scaled dQ GEMM over the dS8
     // tiles pass 1 just stored (stream-ordered behind the main kernel).
+    if (params.kv_psi_only) { return; }
     if constexpr (kHeadDim >= 256) {
-    run_fq8_dq_pass2_fp11<Is_causal>(params, stream);
+    run_fq8_dq_pass2_fp11<Is_causal, TwoAxis>(params, stream);
     } else {
     run_fq8_dq_pass2_fp11_d128<Is_causal>(params, stream);   // ## Delta-Matching-128
     }
@@ -319,6 +334,15 @@ void run_flash_bwd_fp11_impl(Flash_bwd_fp8_params &params, cudaStream_t stream) 
 template <bool Is_causal>
 void run_flash_bwd_fp11_d256(Flash_bwd_fp8_params &params, cudaStream_t stream) {
     run_flash_bwd_fp11_impl<Is_causal, 256>(params, stream);
+}
+
+template <bool Is_causal>
+void run_flash_bwd_fp11_d256_panel(Flash_bwd_fp8_params &params, cudaStream_t stream, bool packed) {
+    if (packed) {
+        run_flash_bwd_fp11_impl<Is_causal, 256, true, true>(params, stream);
+    } else {
+        run_flash_bwd_fp11_impl<Is_causal, 256, true>(params, stream);
+    }
 }
 
 // ## Delta-Matching-128
@@ -342,7 +366,8 @@ void run_flash_bwd_fp11_varlen_d128(Flash_bwd_fp8_params &params, cudaStream_t s
     using TileShape_MNK = cute::Shape<Int<kBlockM>, Int<kBlockN>, Int<kHeadDim>>;
     using ClusterShape = cute::Shape<_1, Int<1>, _1>;
     using CollectiveMainloop = flash::CollectiveMainloopBwdSm90Fp8R<
-        FA3FP11_HD128_QST, FA3FP11_HD128_DOST, FA3FP11_HD128_DOTST, Is_causal, true /*Varlen*/>;
+        FA3FP11_HD128_QST, FA3FP11_HD128_DOST, FA3FP11_HD128_DOTST, Is_causal,
+        false /*QueryBanded*/, false /*TwoAxis*/, false /*ProducerStats*/, true /*Varlen*/>;
     using CollectiveEpilogue = flash::CollectiveEpilogueBwd<
         TileShape_MNK, ElementOut, ArchTag, CollectiveMainloop::NumMmaThreads,
         true /*Varlen*/, false /*dKV_swapAB*/, 1 /*AtomLayoutKdKV*/>;
@@ -400,6 +425,7 @@ void run_flash_bwd_fp11_varlen_d128(Flash_bwd_fp8_params &params, cudaStream_t s
         total_padded / kBlockM, total_padded / kBlockN,
         params.dlt_part_ptr, params.dbg_rows_ptr, params.dbg_rowsabs_ptr,
         params.dbg_cks_ptr,
+        false /*kv_psi_only*/, Fp8BwdQueryBand{},
         params.cu_padded_sq, params.total_padded_sq
     };
     typename CollectiveEpilogue::Arguments epilogue_args {
@@ -509,6 +535,7 @@ void run_flash_bwd_fp11_varlen_d256(Flash_bwd_fp8_params &params, cudaStream_t s
         total_padded / CollectiveMainloop::kBlockMh, total_padded / kBlockN,
         params.dlt_part_ptr, params.dbg_rows_ptr, params.dbg_rowsabs_ptr,
         params.dbg_cks_ptr,
+        false /*kv_psi_only*/, 0 /*ds_key_tile_begin*/, Fp8BwdTwoAxis{},
         params.cu_padded_sq, params.total_padded_sq
     };
     typename CollectiveEpilogue::Arguments epilogue_args {

@@ -28,6 +28,7 @@
 #include <array>
 #include <map>
 #include <mutex>
+#include <queue>
 #include <tuple>
 #include <vector>
 
@@ -61,6 +62,8 @@
 #ifndef FA3FP11_M16_P0V3_NBWG
 #define FA3FP11_M16_P0V3_NBWG 2
 #endif
+
+#include "fp11_delta_v4n.h"   // KDA-P0: d256 pass 0 with one n128 wgmma chain per warpgroup
 
 namespace flash {
 
@@ -125,6 +128,8 @@ struct DeltaV4 {
     using SmemLayoutAtomK = decltype(cutlass::gemm::collective::detail::ss_smem_selector<GMMA::Major::K, Element,
                                      Int<kBlockN>, Int<kHeadDim / 2>>());
     using SmemLayoutK1 = decltype(tile_to_shape(SmemLayoutAtomK{}, select<1, 2>(TileShape_MNK{})));   // one n-block
+    using SmemLayoutKTma = SmemLayoutK1;
+    using TileShapeKTma = TileShape_MNK;
     using SmemLayoutK = decltype(tile_to_shape(SmemLayoutAtomK{},
                  make_shape(Int<kBlockN>{}, Int<kHeadDim>{}, Int<kNbPerCTA>{})));                      // kNbPerCTA n-blocks
     using SmemLayoutV = SmemLayoutK;
@@ -194,11 +199,13 @@ struct DeltaV4 {
         int const* unit_tab;   // ## FP11-M17 P0MS: [nunits][4] = (bh, group, m_lo, m_hi); nullptr when off
         int nunits;
         int num_heads;
-        int const* cu_seqlens_padded;
-        int const* seqlens_actual;
-        int64_t const* cu_padded_sq;
-        int64_t total_padded_sq;
-        int num_seqs;
+        float* ptr_masspart = nullptr;
+        int part_row_start = 0, part_rows = 0;
+        int const* cu_seqlens_padded = nullptr;
+        int const* seqlens_actual = nullptr;
+        int64_t const* cu_padded_sq = nullptr;
+        int64_t total_padded_sq = 0;
+        int num_seqs = 0;
     };
 
     CUTLASS_DEVICE
@@ -407,8 +414,8 @@ struct DeltaV4 {
                     fq8_part_h1[j] = fq8_part_h0[j] + int64_t(padded_len);
                 } else {
                     fq8_part_h0[j] = params.ptr_dltpart
-                        + ((int64_t(fq8_bh) * params.nbn + nbc) * 2 + 0) * int64_t(seqlen_q);
-                    fq8_part_h1[j] = fq8_part_h0[j] + int64_t(seqlen_q);
+                        + (int64_t(fq8_bh) * params.nbn + nbc) * 2 * params.part_rows;
+                    fq8_part_h1[j] = fq8_part_h0[j] + params.part_rows;
                 }
             }
             float const* fq8_q8s_base = params.ptr_q8s + fq8_bh * params.nblk_q + q_blk_off;
@@ -465,10 +472,34 @@ struct DeltaV4 {
                     a1 = flash::Allreduce<4>::run(a1, fq8_sum_op);
                     if ((wtid & 3) == 0 && nb_valid[j]) {
                         int const fq8_row = mi == 0 ? row0 : row1;
-                        int const r = m_block * kBlockM + fq8_row;
-                        if (!Varlen || r < seqlen_q) {
-                            fq8_part_h0[j][r] = a0 * kFq8MoInv;
-                            fq8_part_h1[j][r] = a1 * kFq8MoInv;
+                        if constexpr (Varlen) {
+                            int const r = m_block * kBlockM + fq8_row;
+                            if (r < seqlen_q) {
+                                fq8_part_h0[j][r] = a0 * kFq8MoInv;
+                                fq8_part_h1[j][r] = a1 * kFq8MoInv;
+                            }
+                        } else {
+                            int const row = m_block * kBlockM + fq8_row - params.part_row_start;
+                            fq8_part_h0[j][row] = a0 * kFq8MoInv;
+                            fq8_part_h1[j][row] = a1 * kFq8MoInv;
+                        }
+                    }
+                    if constexpr (!Varlen) {
+                        if (params.ptr_masspart != nullptr) {
+                            float p0 = 0.f, p1 = 0.f;
+                            #pragma unroll
+                            for (int ni = 0; ni < 8; ++ni) {
+                                p0 += scores(mi, ni);
+                                p1 += scores(mi, ni + 8);
+                            }
+                            p0 = flash::Allreduce<4>::run(p0, fq8_sum_op);
+                            p1 = flash::Allreduce<4>::run(p1, fq8_sum_op);
+                            if ((wtid & 3) == 0 && nb_valid[j]) {
+                                int const row = m_block * kBlockM + (mi == 0 ? row0 : row1) - params.part_row_start;
+                                int64_t const offset = (int64_t(fq8_bh) * params.nbn + nb_base + j) * 2 * params.part_rows + row;
+                                params.ptr_masspart[offset] = p0 * kFq8MoInv;
+                                params.ptr_masspart[offset + params.part_rows] = p1 * kFq8MoInv;
+                            }
                         }
                     }
                 }
@@ -572,10 +603,22 @@ struct DeltaV4 {
 
 }  // namespace flash
 
+#ifndef FA3FP11_D256_P0TAIL
+#define FA3FP11_D256_P0TAIL 1
+#endif
+#ifndef FA3FP11_D256_P0LPT
+#define FA3FP11_D256_P0LPT 1
+#endif
 // Host launch: pass 0 v3 + the unchanged pass 0.5 reduce (fp11_delta.h's kernel).
 template <bool Is_causal, int kHeadDim_>
 void run_flash_delta_v4_fp11_impl(Flash_bwd_fp8_params &params, cudaStream_t stream) {
-    using Kernel = flash::DeltaV4<Is_causal, FA3FP11_M16_P0V2_ATOMN, (kHeadDim_ < 256 ? FA3FP11_HD128_P0NBWG : FA3FP11_M16_P0V3_NBWG), kHeadDim_>;
+#if FA3FP11_D256_P0N128
+    static_assert(kHeadDim_ == 256, "The V4N host launcher is only used for D256");
+    using Kernel = flash::DeltaV4N<Is_causal>;
+#else
+    using Kernel = flash::DeltaV4<Is_causal, FA3FP11_M16_P0V2_ATOMN,
+                                 (kHeadDim_ < 256 ? FA3FP11_HD128_P0NBWG : FA3FP11_M16_P0V3_NBWG), kHeadDim_>;
+#endif
     using Element = typename Kernel::Element;
     using namespace cute;
     int const seqlen_q = params.seqlen_q;
@@ -583,6 +626,9 @@ void run_flash_delta_v4_fp11_impl(Flash_bwd_fp8_params &params, cudaStream_t str
     int const nbm = cute::ceil_div(seqlen_q, Kernel::kBlockM);
     int const nbn = cute::ceil_div(seqlen_k, Kernel::kBlockN);
     int const ngroups = cute::ceil_div(nbn, Kernel::kNbPerCTA);
+    int const part_rows = params.dlt_query_rows != 0 ? params.dlt_query_rows : seqlen_q;
+    int const m_begin = params.dlt_query_begin / Kernel::kBlockM;
+    int const m_end = std::min(nbm, m_begin + part_rows / Kernel::kBlockM);
 
     typename Kernel::ShapeQKV shape_Q = make_shape(seqlen_q, params.d, params.h, params.b);
     typename Kernel::StrideQKV stride_Q = make_stride(params.q_row_stride, _1{}, params.q_head_stride, params.q_batch_stride);
@@ -599,9 +645,9 @@ void run_flash_delta_v4_fp11_impl(Flash_bwd_fp8_params &params, cudaStream_t str
     typename Kernel::TMA_QdO tma_load_dO = make_tma_copy_A_sm90(
         cute::SM90_TMA_LOAD{}, mdO, take<0, 2>(typename Kernel::SmemLayoutdO{}), typename Kernel::TileShape_MNK{}, typename Kernel::ClusterShape{});
     typename Kernel::TMA_K tma_load_K = make_tma_copy_B_sm90(
-        cute::SM90_TMA_LOAD{}, mK, typename Kernel::SmemLayoutK1{}, typename Kernel::TileShape_MNK{}, typename Kernel::ClusterShape{});
+        cute::SM90_TMA_LOAD{}, mK, typename Kernel::SmemLayoutKTma{}, typename Kernel::TileShapeKTma{}, typename Kernel::ClusterShape{});
     typename Kernel::TMA_K tma_load_V = make_tma_copy_B_sm90(
-        cute::SM90_TMA_LOAD{}, mV, typename Kernel::SmemLayoutK1{}, typename Kernel::TileShape_MNK{}, typename Kernel::ClusterShape{});
+        cute::SM90_TMA_LOAD{}, mV, typename Kernel::SmemLayoutKTma{}, typename Kernel::TileShapeKTma{}, typename Kernel::ClusterShape{});
 
     typename flash::TileSchedulerArguments scheduler_args {
         ngroups, params.h, params.b, 1 /*num_splits*/,
@@ -612,14 +658,14 @@ void run_flash_delta_v4_fp11_impl(Flash_bwd_fp8_params &params, cudaStream_t str
     };
     // ## FP11-M17 P0MS: the unit table (bh, group, m_lo, m_hi), full chunks first then remainders by
     // length descending; built once per shape and cached on the device (one entry per distinct
-    // (b, h, seqlen_q, seqlen_k, causal, device)).
+    // (b, h, seqlen_q, seqlen_k, causal, device, num_sm)); the tables are a few KB per shape.
     int const* unit_tab = nullptr;
     int nunits = 0;
     if constexpr (FA3FP11_M17_P0MS > 0) {
-        static std::map<std::tuple<int, int, int, int, bool, int>, std::pair<int*, int>> cache;   // device buffer (kept for the process lifetime), nunits
+        static std::map<std::tuple<int, int, int, int, bool, int, int, int, int>, std::pair<int*, int>> cache;
         static std::mutex mu;
         int dev = -1; cudaGetDevice(&dev);
-        auto key = std::make_tuple(params.b, params.h, seqlen_q, seqlen_k, Is_causal, dev);
+        auto key = std::make_tuple(params.b, params.h, seqlen_q, seqlen_k, Is_causal, dev, params.num_sm, m_begin, m_end);
         std::lock_guard<std::mutex> lk(mu);
         auto it = cache.find(key);
         if (it == cache.end()) {
@@ -629,23 +675,81 @@ void run_flash_delta_v4_fp11_impl(Flash_bwd_fp8_params &params, cudaStream_t str
                     int const nb0 = Kernel::kNbPerCTA * g;
                     int m_min = 0;
                     if (Is_causal) { m_min = std::max(0, (nb0 * Kernel::kBlockN + seqlen_q - seqlen_k) / Kernel::kBlockM); }
-                    for (int lo = m_min; lo < nbm; lo += FA3FP11_M17_P0MS) {
-                        int const hi = std::min(nbm, lo + FA3FP11_M17_P0MS);
+                    // KDA-P0B LPT (D128-v6 P0LPT at d256): one unit per (bh, group) = no m-split; the length-descending
+                    // stable sort below then dispatches every head's longest group first (a global longest-first order).
+                    int const ms = (kHeadDim_ >= 256 && FA3FP11_D256_P0LPT) ? (1 << 20) : FA3FP11_M17_P0MS;
+                    for (int lo = std::max(m_min, m_begin); lo < m_end; lo += ms) {
+                        int const hi = std::min(m_end, lo + ms);
                         std::array<int, 4> e{bh, g, lo, hi};
-                        if (hi - lo == FA3FP11_M17_P0MS) { full.push_back(e); } else { part.push_back(e); }
+                        if (hi - lo == ms) { full.push_back(e); } else { part.push_back(e); }
                     }
                 }
             }
             std::stable_sort(part.begin(), part.end(), [](auto const& a, auto const& b) { return (a[3] - a[2]) > (b[3] - b[2]); });
+            std::vector<std::array<int, 4>> units = full;
+            units.insert(units.end(), part.begin(), part.end());
+            if (kHeadDim_ >= 256 && FA3FP11_D256_P0LPT && FA3FP11_D256_P0TAIL) {
+                // KDA-P0B TAIL (persistent-kernel / tail-effect style balance on the unit table, bitwise): the units are
+                // dispatched in table order to whichever SM frees first.  Equal-length non-causal units leave a partial
+                // last wave (e.g. 512 units of 256 m-blocks on 132 SMs = 3.88 waves).  Keep the first K units whole and cut
+                // the rest stream-K style: their m ranges, concatenated, are cut into num_sm segments of equal work, each
+                // piece = the part of one unit inside one segment; pieces are dispatched longest first.  K (from
+                // (waves - w) * num_sm, w = 0..5, or no cut at all) minimizes a list-scheduling model of the dispatch
+                // (piece cost = its m-blocks + 2 for the K/V load and pipeline fill; fitted to the measured chunk-32 vs
+                // one-unit pass 0 times).  Every (m-block, n-block) tile is still computed exactly once into its slot.
+                int const S = std::max(1, params.num_sm);
+                auto simulate = [&](std::vector<std::array<int, 4>> const& v) {
+                    std::priority_queue<double, std::vector<double>, std::greater<double>> h;
+                    for (int i = 0; i < S; ++i) { h.push(0.0); }
+                    double mx = 0.0;
+                    for (auto const& e : v) {
+                        double t = h.top(); h.pop();
+                        t += double(e[3] - e[2]) + 2.0;
+                        mx = std::max(mx, t);
+                        h.push(t);
+                    }
+                    return mx;
+                };
+                auto streamk = [&](int K) {
+                    std::vector<std::array<int, 4>> out(units.begin(), units.begin() + K), pieces;
+                    int64_t tot = 0;
+                    for (size_t i = K; i < units.size(); ++i) { tot += units[i][3] - units[i][2]; }
+                    if (tot == 0) { return out; }
+                    int64_t const seg = (tot + S - 1) / S;
+                    int64_t pos = 0;
+                    for (size_t i = K; i < units.size(); ++i) {
+                        auto const& e = units[i];
+                        int lo = e[2];
+                        while (lo < e[3]) {
+                            int64_t const room = seg - pos % seg;
+                            int const take = int(std::min<int64_t>(room, e[3] - lo));
+                            pieces.push_back({e[0], e[1], lo, lo + take});
+                            lo += take; pos += take;
+                        }
+                    }
+                    std::stable_sort(pieces.begin(), pieces.end(), [](auto const& a, auto const& b) { return (a[3] - a[2]) > (b[3] - b[2]); });
+                    out.insert(out.end(), pieces.begin(), pieces.end());
+                    return out;
+                };
+                std::vector<std::array<int, 4>> best = units;
+                double best_t = simulate(units);
+                int const U = int(units.size());
+                for (int w = 0; w < 6; ++w) {
+                    int const Kw = std::max(0, (U / S - w) * S);
+                    auto c = streamk(Kw);
+                    double const t = simulate(c);
+                    if (t < best_t - 1e-6) { best_t = t; best = std::move(c); }
+                }
+                units = std::move(best);
+            }
             std::vector<int> flat;
-            for (auto const& e : full) { flat.insert(flat.end(), e.begin(), e.end()); }
-            for (auto const& e : part) { flat.insert(flat.end(), e.begin(), e.end()); }
+            for (auto const& e : units) { flat.insert(flat.end(), e.begin(), e.end()); }
             int* dbuf = nullptr;
             CHECK_CUDA(cudaMalloc(&dbuf, flat.size() * sizeof(int)));
             // stream-ordered and synchronous for this call (the host vector dies at the end of the scope)
             CHECK_CUDA(cudaMemcpyAsync(dbuf, flat.data(), flat.size() * sizeof(int), cudaMemcpyHostToDevice, stream));
             CHECK_CUDA(cudaStreamSynchronize(stream));
-            it = cache.emplace(key, std::make_pair(dbuf, int(full.size() + part.size()))).first;
+            it = cache.emplace(key, std::make_pair(dbuf, int(units.size()))).first;
         }
         unit_tab = it->second.first;
         nunits = it->second.second;
@@ -662,8 +766,7 @@ void run_flash_delta_v4_fp11_impl(Flash_bwd_fp8_params &params, cudaStream_t str
         params.dlt_part_ptr,
         nbm, nbn, ngroups, params.b,
         Kernel::Scheduler::to_underlying_arguments(scheduler_args),
-        unit_tab, nunits, params.h,
-        nullptr, nullptr, nullptr, 0, params.b
+        unit_tab, nunits, params.h, params.dlt_mass_part_ptr, params.dlt_query_begin, part_rows
     };
     dim3 grid_dims = Kernel::Scheduler::get_grid_shape(kp.scheduler, params.num_sm);
     if constexpr (FA3FP11_M17_P0MS > 0) { grid_dims = dim3(nunits, 1, 1); }
@@ -682,9 +785,13 @@ void run_flash_delta_v4_fp11_impl(Flash_bwd_fp8_params &params, cudaStream_t str
 
     // PASS 0.5: the M5 fixed-order reduce, unchanged.
     {
-        dim3 grid(nbm, params.b * params.h, 1);
+        dim3 grid(m_end - m_begin, params.b * params.h, 1);
         fp11d::fp11_delta_reduce_kernel<<<grid, 64, 0, stream>>>(
-            params.dlt_part_ptr, params.dlt_ptr, nbn, params.seqlen_q, Is_causal);
+            params.dlt_part_ptr, params.dlt_ptr, nbn, params.seqlen_q, Is_causal, params.dlt_query_begin, part_rows);
+        if (params.dlt_mass_ptr != nullptr) {
+            fp11d::fp11_delta_reduce_kernel<<<grid, 64, 0, stream>>>(
+                params.dlt_mass_part_ptr, params.dlt_mass_ptr, nbn, params.seqlen_q, Is_causal, params.dlt_query_begin, part_rows);
+        }
         cudaError_t e_ = cudaGetLastError();
         if (e_ != cudaSuccess) { fprintf(stderr, "[delta_matching pass 0.5] launch: %s\n", cudaGetErrorString(e_)); exit(1); }
     }
@@ -743,6 +850,7 @@ void run_flash_delta_v4_fp11_varlen_d256(Flash_bwd_fp8_params &params, cudaStrea
         nbm, nbn, ngroups, 1,
         Kernel::Scheduler::to_underlying_arguments(scheduler_args),
         nullptr, 0, params.h,
+        nullptr, 0, total_padded,
         params.cu_seqlens_padded, params.seqlens_actual,
         params.cu_padded_sq, params.total_padded_sq, params.num_seqs
     };

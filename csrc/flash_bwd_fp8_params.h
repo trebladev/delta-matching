@@ -2,6 +2,27 @@
 #pragma once
 #include "flash.h"
 
+struct Fp8BwdTwoAxis {
+    int query_begin;
+    int query_count;
+    float* dk;
+    float* dv;
+    float* bases;
+    void const* panel_kt;
+};
+
+struct Fp8BwdQueryBand {
+    int begin;
+    int count;
+    int key_tiles;
+    float* dk;
+    float* dv;
+    float* dk_max;
+    int key_begin;
+    float* dq_unscaled;
+    float* dq_psi_max;
+};
+
 struct Flash_bwd_fp8_params : public Flash_bwd_params {
     // Route-A sequence-packed metadata. Null pointers retain the dense path.
     int const* cu_seqlens_padded;
@@ -34,6 +55,11 @@ struct Flash_bwd_fp8_params : public Flash_bwd_params {
     // carries the fields but compiles no code that reads them.
     float* dlt_part_ptr;
     float* dlt_ptr;
+    // Only the CP pass-0 parts op supplies these. The old delta output is unchanged.
+    float* dlt_mass_part_ptr;
+    float* dlt_mass_ptr;
+    int dlt_query_begin;   // Start row of the D256 reduction slab, in the full Q sequence.
+    int dlt_query_rows;    // Scratch row extent, shared by the numerator and mass.
     float* dbg_rows_ptr;
     float* dbg_rowsabs_ptr;
     unsigned int* dbg_cks_ptr;
@@ -46,6 +72,24 @@ struct Flash_bwd_fp8_params : public Flash_bwd_params {
     void const* doraw_ptr;
     int64_t vraw_row_stride, vraw_head_stride, vraw_batch_stride;
     int64_t doraw_row_stride, doraw_head_stride, doraw_batch_stride;
+    // ## CP ring (dm_cp): explicit twin strides (d-row, head, batch; s is unit-stride) so that a batch of ring blocks can
+    // share one Q / dO (batch stride 0) and read K^T straight from the gathered buffers.  Zero-init = the contiguous
+    // defaults (bwd_fp8_core fills them).  dq_acc_ptr != nullptr: pass 2 loops over the batch inside each CTA and
+    // accumulates (dq_acc_mode 1) or stores (2) fp32 dQ into one (s_q, h, d) tensor (no bf16 dq is written).
+    int64_t qt_d_stride, qt_head_stride, qt_batch_stride;
+    int64_t kt_d_stride, kt_head_stride, kt_batch_stride;
+    int64_t dot_d_stride, dot_head_stride, dot_batch_stride;
+    float* dq_acc_ptr;
+    int64_t dqa_row_stride, dqa_head_stride;
+    int dq_acc_mode;
+    bool kv_psi_only;  // Keep the realized tile scales, skip dS stores and pass 2.
+    // D256 key-band workspace. Zero tile count selects the existing unbanded path.
+    int ds_key_tile_begin;
+    int ds_key_tile_count;
+    float* dq_band_carry;
+    float* dq_band_psi_max;
+    Fp8BwdTwoAxis panel;
+    Fp8BwdQueryBand query_band;
 };
 
 // ## FQ8: fwd params extension (per-block scales).

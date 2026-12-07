@@ -77,7 +77,7 @@ namespace flash {
 
 using namespace cute;
 
-template <bool Is_causal, int kNWG_, bool Varlen_ = false>
+template <bool Is_causal, int kNWG_, bool ReturnMass = false, bool Varlen_ = false>
 struct DeltaV6 {
     static constexpr bool Varlen = Varlen_;
     using Element = cutlass::float_e4m3_t;
@@ -174,12 +174,13 @@ struct DeltaV6 {
         ShapeLSE shape_LSE;
         StrideLSE stride_LSE_log2;
         float* ptr_dlt;          // [B, H, seqlen_q] fp32 (or [1, H, total_padded] in varlen)
+        float* ptr_mass;
         int nbm, nbn, npairs;
         int num_batch, num_heads;
-        int const* cu_seqlens_padded;
-        int const* seqlens_actual;
-        int num_seqs;
-        int total_padded;
+        int const* cu_seqlens_padded = nullptr;
+        int const* seqlens_actual = nullptr;
+        int num_seqs = 0;
+        int total_padded = 0;
     };
 
     CUTLASS_DEVICE
@@ -262,8 +263,10 @@ struct DeltaV6 {
                 int const row = p * kRowsCTA + (warp_group_idx - 1) * kBlockM + warp_group_thread_idx;
                 if constexpr (Varlen) {
                     params.ptr_dlt[int64_t(bh) * params.total_padded + offset_seq + row] = 0.0f;
-                } else {
-                    if (row < seqlen_q) { params.ptr_dlt[int64_t(bh) * seqlen_q + row] = 0.0f; }
+                } else if (row < seqlen_q) {
+                    int64_t const offset = int64_t(bh) * seqlen_q + row;
+                    params.ptr_dlt[offset] = 0.0f;
+                    if constexpr (ReturnMass) { params.ptr_mass[offset] = 0.0f; }
                 }
             }
             return;
@@ -430,6 +433,7 @@ struct DeltaV6 {
             // scales by 2^-8 and accumulates into fp64 per row; the quad is reduced once, in fp64, after the loop.
             // Fixed order and one writer per row: deterministic.
             double acc_q0 = 0.0, acc_q1 = 0.0;   // this lane's partial of row0 / row1
+            double mass_q0 = 0.0, mass_q1 = 0.0;
             double acc_r = 0.0;                  // the quad-reduced row value this lane stores (quad_hi: row1)
             bool const quad_hi = (wtid & 2) != 0;
             auto rowsum_step = [&](auto& tSrS, auto& tdPrdP, float dp_g0, float dp_g1) {
@@ -447,6 +451,16 @@ struct DeltaV6 {
                 }
                 acc_q0 += double((a[0][0] + a[0][1]) * kFq8MoInv);
                 acc_q1 += double((a[1][0] + a[1][1]) * kFq8MoInv);
+                if constexpr (ReturnMass) {
+                    float p0 = 0.f, p1 = 0.f;
+                    #pragma unroll
+                    for (int ni = 0; ni < 16; ++ni) {
+                        p0 += scores(0, ni);
+                        p1 += scores(1, ni);
+                    }
+                    mass_q0 += double(p0 * kFq8MoInv);
+                    mass_q1 += double(p1 * kFq8MoInv);
+                }
             };
 
             if constexpr (kNWG == 4) {
@@ -637,15 +651,24 @@ struct DeltaV6 {
                     if (r < seqlen_q) { params.ptr_dlt[int64_t(bh) * seqlen_q + r] = float(acc_r); }
                 }
             }
+            if constexpr (ReturnMass) {
+                double r0 = mass_q0 + __shfl_xor_sync(uint32_t(-1), mass_q0, 1);
+                double r1 = mass_q1 + __shfl_xor_sync(uint32_t(-1), mass_q1, 1);
+                r0 = r0 + __shfl_xor_sync(uint32_t(-1), r0, 2);
+                r1 = r1 + __shfl_xor_sync(uint32_t(-1), r1, 2);
+                if ((wtid & 1) == 0) {
+                    int const r = m_block * kBlockM + (quad_hi ? row1 : row0);
+                    if (r < seqlen_q) { params.ptr_mass[int64_t(bh) * seqlen_q + r] = float(quad_hi ? r1 : r0); }
+                }
+            }
         }
     }
 };
 
 }  // namespace flash
 
-template <bool Is_causal, int kNWG>
+template <bool Is_causal, int kNWG, bool ReturnMass = false, class Kernel = flash::DeltaV6<Is_causal, kNWG, ReturnMass>>
 void run_flash_delta_v6_fp11_hd128_w(Flash_bwd_fp8_params &params, cudaStream_t stream) {
-    using Kernel = flash::DeltaV6<Is_causal, kNWG>;
     using Element = typename Kernel::Element;
     using namespace cute;
     int const seqlen_q = params.seqlen_q;
@@ -683,9 +706,8 @@ void run_flash_delta_v6_fp11_hd128_w(Flash_bwd_fp8_params &params, cudaStream_t 
         static_cast<float const*>(params.softmax_lse_log2_ptr),
         make_shape(seqlen_q, params.h, params.b),
         make_stride(_1{}, int64_t(seqlen_q), int64_t(params.h) * seqlen_q),
-        params.dlt_ptr,
-        nbm, nbn, npairs, params.b, params.h,
-        nullptr, nullptr, params.b, seqlen_q
+        params.dlt_ptr, params.dlt_mass_ptr,
+        nbm, nbn, npairs, params.b, params.h
     };
     int64_t const grid_x = int64_t(npairs) * params.b * params.h;
     if (grid_x <= 0 || grid_x > 0x7fffffff) {
@@ -713,15 +735,20 @@ void run_flash_delta_v6_fp11_hd128_w(Flash_bwd_fp8_params &params, cudaStream_t 
 // The two agree only to fp32 round-off.
 template <bool Is_causal>
 void run_flash_delta_v6_fp11_hd128(Flash_bwd_fp8_params &params, cudaStream_t stream) {
-    if (params.seqlen_q % 256 == 0) { run_flash_delta_v6_fp11_hd128_w<Is_causal, 4>(params, stream); }
-    else { run_flash_delta_v6_fp11_hd128_w<Is_causal, 2>(params, stream); }
+    if (params.dlt_mass_ptr != nullptr) {
+        if (params.seqlen_q % 256 == 0) { run_flash_delta_v6_fp11_hd128_w<Is_causal, 4, true>(params, stream); }
+        else { run_flash_delta_v6_fp11_hd128_w<Is_causal, 2, true>(params, stream); }
+    } else {
+        if (params.seqlen_q % 256 == 0) { run_flash_delta_v6_fp11_hd128_w<Is_causal, 4>(params, stream); }
+        else { run_flash_delta_v6_fp11_hd128_w<Is_causal, 2>(params, stream); }
+    }
 }
 
 // Varlen pass 0: 128-row grid (ALIGN). kNWG=4 CTAs take sequence-local 256-row
 // windows; kNWG=2 covers leftovers. Dual launch, complementary skip in-kernel.
 template <bool Is_causal, int kNWG>
 void run_flash_delta_v6_fp11_varlen_hd128_w(Flash_bwd_fp8_params &params, cudaStream_t stream) {
-    using Kernel = flash::DeltaV6<Is_causal, kNWG, true>;
+    using Kernel = flash::DeltaV6<Is_causal, kNWG, false, true>;
     using Element = typename Kernel::Element;
     using namespace cute;
     constexpr int kGridStride = 128;
@@ -762,7 +789,7 @@ void run_flash_delta_v6_fp11_varlen_hd128_w(Flash_bwd_fp8_params &params, cudaSt
         static_cast<float const*>(params.softmax_lse_log2_ptr),
         make_shape(total_padded, params.h, 1),
         make_stride(_1{}, int64_t(total_padded), int64_t(params.h) * total_padded),
-        params.dlt_ptr,
+        params.dlt_ptr, nullptr,
         nbm, nbn, npairs, 1, params.h,
         params.cu_seqlens_padded, params.seqlens_actual, params.num_seqs, total_padded
     };
