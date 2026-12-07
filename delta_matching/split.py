@@ -217,9 +217,8 @@ def _bwd_varlen_by_head_groups(
                 )
             dq_out[:, hs].copy_(dq_g)
             if inline_fold:
-                kv_cnt = ks.stop - ks.start
-                dk_out[:, ks].copy_(dk_g.reshape(T_out, kv_cnt, n_rep, D).sum(2))
-                dv_out[:, ks].copy_(dv_g.reshape(T_out, kv_cnt, n_rep, D).sum(2))
+                from .varlen import gqa_fold_dkv_varlen
+                gqa_fold_dkv_varlen(dk_g, dv_g, n_rep, out_k=dk_out[:, ks], out_v=dv_out[:, ks])
             else:
                 dk_out[:, hs].copy_(dk_g)
                 dv_out[:, hs].copy_(dv_g)
@@ -231,6 +230,6 @@ def _bwd_varlen_by_head_groups(
         for s in streams:
             cur.wait_stream(s)
     if fold_gqa and (Hkv < H) and not inline_fold:
-        dk_out = dk_out.reshape(T_out, Hkv, n_rep, D).sum(2)
-        dv_out = dv_out.reshape(T_out, Hkv, n_rep, D).sum(2)
+        from .varlen import gqa_fold_dkv_varlen
+        dk_out, dv_out = gqa_fold_dkv_varlen(dk_out, dv_out, n_rep)
     return dq_out, dk_out, dv_out

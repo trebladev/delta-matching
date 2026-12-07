@@ -573,6 +573,8 @@ struct P2VarlenParams {
     int64_t const* cu_padded_sq;
     int64_t total_tiles_per_head;
     int nbm;
+    flash::DML2SwizzleParams l2;
+    int2 const* tile_map;
 };
 
 struct SharedStorageVarlen {
@@ -587,17 +589,35 @@ __global__ void __launch_bounds__(128, 1)
 fq8_dq_pass2_varlen_kernel(CUTE_GRID_CONSTANT P2VarlenParams const params) {
     extern __shared__ char smem_raw[];
     auto& shared = *reinterpret_cast<SharedStorageVarlen*>(smem_raw);
-    int const global_mb = int(blockIdx.x);   // x = mb (fastest: L2 reuse of Kt within head; seq-ascending LPT)
-    int const h_idx = int(blockIdx.y);
+    int r = 0, h_idx = 0;
+    flash::dm_decode_l2_swizzle(params.l2, int(blockIdx.x), r, h_idx);
     int const tid = threadIdx.x;
 
-    int const seq_idx = flash::dm_varlen_locate_seq(params.cu_seqlens_padded, params.num_seqs, global_mb * kBM);
-    int const offset_seq = params.cu_seqlens_padded[seq_idx];
-    int const padded_len = params.cu_seqlens_padded[seq_idx + 1] - offset_seq;
-    int const actual_len = params.seqlens_actual[seq_idx];
-    int const nbm_seq = padded_len / kBM;
-    int const local_fwd = global_mb - offset_seq / kBM;
-    int const mb = Is_causal ? (nbm_seq - 1 - local_fwd) : local_fwd;
+    int seq_idx, mb;
+    int offset_seq, padded_len, actual_len;
+    if (params.tile_map != nullptr) {
+        int2 const tm = params.tile_map[r];
+        seq_idx = tm.x;
+        mb = tm.y;
+        offset_seq = params.cu_seqlens_padded[seq_idx];
+        padded_len = params.cu_seqlens_padded[seq_idx + 1] - offset_seq;
+        actual_len = params.seqlens_actual[seq_idx];
+    } else if (params.num_seqs == 1) {
+        seq_idx = 0;
+        offset_seq = 0;
+        padded_len = params.cu_seqlens_padded[1];
+        actual_len = params.seqlens_actual[0];
+        int const nbm_seq = padded_len / kBM;
+        mb = Is_causal ? (nbm_seq - 1 - r) : r;
+    } else {
+        seq_idx = flash::dm_varlen_locate_seq(params.cu_seqlens_padded, params.num_seqs, r * kBM);
+        offset_seq = params.cu_seqlens_padded[seq_idx];
+        padded_len = params.cu_seqlens_padded[seq_idx + 1] - offset_seq;
+        actual_len = params.seqlens_actual[seq_idx];
+        int const nbm_seq = padded_len / kBM;
+        int const local_fwd = r - offset_seq / kBM;
+        mb = Is_causal ? (nbm_seq - 1 - local_fwd) : local_fwd;
+    }
     bool const unpadded_out = (params.cu_seqlens_out != nullptr);
     int const out_offset = unpadded_out ? params.cu_seqlens_out[seq_idx] : offset_seq;
 
@@ -793,7 +813,7 @@ void run_fq8_dq_pass2_fp11(Flash_bwd_fp8_params &params, cudaStream_t stream) {
 }
 
 template <bool Is_causal>
-void run_fq8_dq_pass2_fp11_varlen(Flash_bwd_fp8_params &params, cudaStream_t stream) {
+void run_fq8_dq_pass2_fp11_varlen(Flash_bwd_fp8_params &params, cudaStream_t stream, int2 const* mb_map = nullptr) {
     using namespace fq8p2;
     int const total_padded = params.total_q;
     if (total_padded <= 0 || params.b <= 0 || params.total_padded_sq <= 0) { return; }
@@ -811,17 +831,21 @@ void run_fq8_dq_pass2_fp11_varlen(Flash_bwd_fp8_params &params, cudaStream_t str
     Tensor mB = make_tensor(make_gmem_ptr(static_cast<Element const*>(params.kt_ptr)),
                             shape_b, stride_b);
     TmaB tma_b = make_tma_copy(cute::SM90_TMA_LOAD{}, mB, SmemLayoutB{}(_, _, _0{}));
+    // Kt is shared across query heads in each KV group: size = total_padded * kBD bytes per KV head.
+    int const swizzle = flash::dm_l2_kv_head_swizzle(int64_t(total_padded) * kBD, params.h, params.h_k);
     P2VarlenParams p2{tma_a, tma_b, shape_a, shape_b, params.psi_ptr,
                       params.dq_ptr, params.dq_row_stride, params.dq_head_stride,
                       params.scale_softmax / 256.0f, params.h, params.h_k, params.b,
                       params.cu_seqlens_q, params.seqused_q, params.cu_seqlens_out,
-                      params.cu_padded_sq, total_tiles_per_head, total_mb};
+                      params.cu_padded_sq, total_tiles_per_head, total_mb,
+                      flash::dm_make_l2_swizzle(total_mb, params.h, swizzle), mb_map};
     auto* kernel = &fq8p2::fq8_dq_pass2_varlen_kernel<Is_causal>;
     constexpr int kSmem = int(sizeof(SharedStorageVarlen));
     if (kSmem >= 48 * 1024) {
         CHECK_CUDA(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem));
     }
-    dim3 grid(total_mb, params.h, 1);
+    int64_t const grid_x = int64_t(total_mb) * params.h;
+    dim3 grid(static_cast<unsigned>(grid_x), 1, 1);
     kernel<<<grid, 128, kSmem, stream>>>(p2);
     CHECK_CUDA_KERNEL_LAUNCH();
 }

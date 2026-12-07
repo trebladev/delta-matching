@@ -33,6 +33,7 @@ struct Flash_bwd_fp8_params : public Flash_bwd_params {
     int64_t total_padded_sq;
     int num_seqs;
     bool is_varlen;
+    int* varlen_tile_map;        // Optional GPU-built LPT int2 tile map(s) for varlen schedulers
     void const* qt_ptr;
     void const* kt_ptr;
     void const* dot_ptr;

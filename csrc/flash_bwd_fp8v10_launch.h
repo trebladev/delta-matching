@@ -441,19 +441,39 @@ void run_flash_bwd_fp11_varlen_d128(Flash_bwd_fp8_params &params, cudaStream_t s
         cu_out_dkv, params.seqused_k,
     };
     int const num_blocks_n = total_padded / kBlockN;
+    int const total_mb = total_padded / kBlockM;
+    int2* nb_map = nullptr;
+    int2* mb_map = nullptr;
+    if (params.b > 1 && params.varlen_tile_map != nullptr) {
+        int* cur_ptr = params.varlen_tile_map;
+        if (num_blocks_n <= flash::kDMMaxSortTiles) {
+            nb_map = reinterpret_cast<int2*>(cur_ptr);
+            cur_ptr += num_blocks_n * 2;
+        }
+        if (total_mb <= flash::kDMMaxSortTiles) {
+            mb_map = reinterpret_cast<int2*>(cur_ptr);
+        }
+        if (nb_map != nullptr || mb_map != nullptr) {
+            flash::dm_build_bwd_tile_maps_kernel<kBlockN, Is_causal><<<2, 256, 0, stream>>>(
+                params.cu_seqlens_k, params.seqused_k, params.b, num_blocks_n, total_mb, nb_map, mb_map);
+            CHECK_CUDA_KERNEL_LAUNCH();
+        }
+    }
     typename flash::TileSchedulerArguments scheduler_args {
         num_blocks_n, params.h, params.b, 1 /*num_splits*/,
         params.h / params.h_k,
         total_padded, total_padded, params.d, params.dv, sizeof(Element),
-        nullptr, params.cu_seqlens_k, params.seqused_k
+        nullptr, params.cu_seqlens_k, params.seqused_k,
+        nullptr, nullptr, reinterpret_cast<int const*>(nb_map)
     };
     int device;
     cudaGetDevice(&device);
     typename AttnKernel::Params kernel_params = AttnKernel::to_underlying_arguments(
         {mainloop_args, epilogue_args, {device, params.num_sm}, scheduler_args});
-    if (params.h <= 0 || params.h > 65535) {
-        fprintf(stderr, "[delta_matching pass 1 varlen hd128] heads must be in (0, 65535] (got %d)\n",
-                params.h);
+    int64_t const grid_x = int64_t(num_blocks_n) * params.h;
+    if (grid_x <= 0 || grid_x > 0x7fffffff) {
+        fprintf(stderr, "[delta_matching pass 1 varlen hd128] grid too large: nbn=%d h=%d\n",
+                num_blocks_n, params.h);
         exit(1);
     }
     dim3 grid_dims = AttnKernel::get_grid_shape(kernel_params);
@@ -463,7 +483,7 @@ void run_flash_bwd_fp11_varlen_d128(Flash_bwd_fp8_params &params, cudaStream_t s
         CHECK_CUDA(cudaFuncSetAttribute(cutlass::device_kernel<AttnKernel>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size));
     }
     CHECK_CUTLASS(cutlass::kernel_launch<AttnKernel>(grid_dims, block_dims, smem_size, stream, kernel_params, false /*launch_with_pdl*/));
-    run_fq8_dq_pass2_fp11_varlen_d128<Is_causal>(params, stream);
+    run_fq8_dq_pass2_fp11_varlen_d128<Is_causal>(params, stream, mb_map);
 }
 
 // Block-aligned varlen backward (head_dim 256): Pass 1 (V10, non-persistent single-tile) + Pass 2 (varlen dQ).
@@ -553,19 +573,39 @@ void run_flash_bwd_fp11_varlen_d256(Flash_bwd_fp8_params &params, cudaStream_t s
         cu_out_dkv, params.seqused_k,
     };
     int const num_blocks_n = total_padded / kBlockN;
+    int const total_mb = total_padded / kBlockM;
+    int2* nb_map = nullptr;
+    int2* mb_map = nullptr;
+    if (params.b > 1 && params.varlen_tile_map != nullptr) {
+        int* cur_ptr = params.varlen_tile_map;
+        if (num_blocks_n <= flash::kDMMaxSortTiles) {
+            nb_map = reinterpret_cast<int2*>(cur_ptr);
+            cur_ptr += num_blocks_n * 2;
+        }
+        if (total_mb <= flash::kDMMaxSortTiles) {
+            mb_map = reinterpret_cast<int2*>(cur_ptr);
+        }
+        if (nb_map != nullptr || mb_map != nullptr) {
+            flash::dm_build_bwd_tile_maps_kernel<kBlockN, Is_causal><<<2, 256, 0, stream>>>(
+                params.cu_seqlens_k, params.seqused_k, params.b, num_blocks_n, total_mb, nb_map, mb_map);
+            CHECK_CUDA_KERNEL_LAUNCH();
+        }
+    }
     typename flash::TileSchedulerArguments scheduler_args {
         num_blocks_n, params.h, params.b, 1 /*num_splits*/,
         params.h / params.h_k,
         total_padded, total_padded, params.d, params.dv, sizeof(Element),
-        nullptr, params.cu_seqlens_k, params.seqused_k
+        nullptr, params.cu_seqlens_k, params.seqused_k,
+        nullptr, nullptr, reinterpret_cast<int const*>(nb_map)
     };
     int device;
     cudaGetDevice(&device);
     typename AttnKernel::Params kernel_params = AttnKernel::to_underlying_arguments(
         {mainloop_args, epilogue_args, {device, params.num_sm}, scheduler_args});
-    if (params.h <= 0 || params.h > 65535) {
-        fprintf(stderr, "[delta_matching pass 1 varlen d256] heads must be in (0, 65535] (got %d)\n",
-                params.h);
+    int64_t const grid_x = int64_t(num_blocks_n) * params.h;
+    if (grid_x <= 0 || grid_x > 0x7fffffff) {
+        fprintf(stderr, "[delta_matching pass 1 varlen d256] grid too large: nbn=%d h=%d\n",
+                num_blocks_n, params.h);
         exit(1);
     }
     dim3 grid_dims = AttnKernel::get_grid_shape(kernel_params);
@@ -575,5 +615,5 @@ void run_flash_bwd_fp11_varlen_d256(Flash_bwd_fp8_params &params, cudaStream_t s
         CHECK_CUDA(cudaFuncSetAttribute(cutlass::device_kernel<AttnKernel>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size));
     }
     CHECK_CUTLASS(cutlass::kernel_launch<AttnKernel>(grid_dims, block_dims, smem_size, stream, kernel_params, false /*launch_with_pdl*/));
-    run_fq8_dq_pass2_fp11_varlen<Is_causal>(params, stream);
+    run_fq8_dq_pass2_fp11_varlen<Is_causal>(params, stream, mb_map);
 }

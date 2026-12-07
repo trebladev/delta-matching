@@ -15,6 +15,7 @@ Data contract:
 """
 from __future__ import annotations
 
+import os
 import torch
 import triton
 import triton.language as tl
@@ -25,6 +26,21 @@ from .core import blocks as _blocks
 from .twins import twin_pi
 
 E4M3_MAX = tl.constexpr(448.0)
+VARLEN_FUSED_TWIN = os.environ.get("DM_VARLEN_FUSED_TWIN", "1") == "1"
+_varlen_twin_checked: set = set()
+
+
+def _selfcheck_varlen_twin(key, x8: torch.Tensor, x8t: torch.Tensor) -> None:
+    """Verify fused SIGMA-row twin matches twin_pi once per (kernel, D, blk) toolchain signature."""
+    if not _producers.SELFCHECK or key in _varlen_twin_checked or torch.cuda.is_current_stream_capturing():
+        return
+    ref = twin_pi(x8)
+    if not torch.equal(ref.view(torch.uint8), x8t.view(torch.uint8)):
+        raise RuntimeError(
+            f"[varlen] SELF-CHECK FAILED for {key}: fused SIGMA twin mismatch on this toolchain; "
+            "set DM_VARLEN_FUSED_TWIN=0"
+        )
+    _varlen_twin_checked.add(key)
 
 
 def varlen_align(head_dim: int) -> int:
@@ -401,7 +417,7 @@ def _quant_kv_varlen_kernel(
     ACTUAL,   # int32 [B]
     K8,       # (Hk, T, D) e4m3 contiguous
     K8S,      # (Hk, T // BLK) fp32 contiguous
-    K8T,      # (Hk, D, T) e4m3 contiguous (plain transpose)
+    K8T,      # (Hk, D, T) e4m3 contiguous (plain transpose; used when WANT_KT)
     V8,       # (Hk, T, D) e4m3 contiguous
     V8S,      # (Hk, T // BLK) fp32 contiguous
     T, B, H,
@@ -409,6 +425,7 @@ def _quant_kv_varlen_kernel(
     svn, svh, svd,
     BLK: tl.constexpr,
     D: tl.constexpr,
+    WANT_KT: tl.constexpr = True,
 ):
     """Fused K+V quantizer: same locate, K centered with pad forced to 0.0, V plain."""
     pid_m = tl.program_id(0)
@@ -425,16 +442,29 @@ def _quant_kv_varlen_kernel(
             hi = mid
     b = lo
     seq_start = tl.load(CU + b)
-    src_start = tl.load(CU_SRC + b)
     seq_actual = tl.load(ACTUAL + b)
 
     rm = tok0 + tl.arange(0, BLK)
     rd = tl.arange(0, D)
+    base = pid_h.to(tl.int64) * T * D + rm.to(tl.int64)[:, None] * D + rd[None, :]
+    if tok0 - seq_start >= seq_actual:
+        # Pure pad block: skip K/V/KM loads and quantization math, write strict zeros + floor scale.
+        floor_s = tl.full([], 1e-30, tl.float32) / E4M3_MAX
+        tl.store(K8S + pid_h.to(tl.int64) * (T // BLK) + pid_m, floor_s)
+        tl.store(V8S + pid_h.to(tl.int64) * (T // BLK) + pid_m, floor_s)
+        z8 = tl.zeros([BLK, D], dtype=tl.float8e4nv)
+        tl.store(K8 + base, z8)
+        tl.store(V8 + base, z8)
+        if WANT_KT:
+            t8_off = pid_h.to(tl.int64) * T * D + rd.to(tl.int64)[:, None] * T + rm[None, :]
+            tl.store(K8T + t8_off, tl.zeros([D, BLK], dtype=tl.float8e4nv))
+        return
+
+    src_start = tl.load(CU_SRC + b)
     local_m = rm - seq_start
     valid = local_m < seq_actual
     rm_src = src_start + local_m
     km = tl.load(KM + (b.to(tl.int64) * H + pid_h) * D + rd)
-    base = pid_h.to(tl.int64) * T * D + rm.to(tl.int64)[:, None] * D + rd[None, :]
 
     kin = (
         rm_src.to(tl.int64)[:, None] * skn
@@ -450,8 +480,9 @@ def _quant_kv_varlen_kernel(
     q = tl.minimum(tl.maximum(q, -E4M3_MAX), E4M3_MAX)
     q8 = q.to(tl.float8e4nv)
     tl.store(K8 + base, q8)
-    t8_off = pid_h.to(tl.int64) * T * D + rd.to(tl.int64)[:, None] * T + rm[None, :]
-    tl.store(K8T + t8_off, tl.trans(q8))
+    if WANT_KT:
+        t8_off = pid_h.to(tl.int64) * T * D + rd.to(tl.int64)[:, None] * T + rm[None, :]
+        tl.store(K8T + t8_off, tl.trans(q8))
 
     vin = (
         rm_src.to(tl.int64)[:, None] * svn
@@ -466,6 +497,103 @@ def _quant_kv_varlen_kernel(
     q = tl.minimum(tl.maximum(q, -E4M3_MAX), E4M3_MAX)
     q8 = q.to(tl.float8e4nv)
     tl.store(V8 + base, q8)
+
+
+@triton.jit
+def _quant_q_varlen_sigma64_kernel(
+    X,        # (T_src, H, D) bf16 with strides (sxn, sxh, sxd)
+    CU,       # int32 [B + 1] (padded offsets)
+    CU_SRC,   # int32 [B] or [B + 1] (source token start offsets)
+    ACTUAL,   # int32 [B]
+    X8,       # (H, T, D) e4m3 contiguous
+    X8S,      # (H, T // BLK) fp32 contiguous
+    X8T,      # (H, D, T) e4m3 contiguous, pi-ordered
+    T, B,
+    sxn, sxh, sxd,
+    SM: tl.constexpr,
+    BLK: tl.constexpr,
+    D: tl.constexpr,
+):
+    """Single-load SIGMA-row-ordered Q quantizer + coalesced pi-ordered twin store.
+    Loads rows in SIGMA[c] order inside 64-row chunks so BOTH X8 (row-major along D)
+    and X8T (transposed along contiguous c) use 100% coalesced 16-B vector stores while
+    avoiding the [128, 128] tl.trans two-store hazard."""
+    pid_m = tl.program_id(0)
+    pid_h = tl.program_id(1)
+    tok0 = pid_m * BLK
+
+    lo = 0
+    hi = B
+    while lo + 1 < hi:
+        mid = (lo + hi) >> 1
+        if tl.load(CU + mid) <= tok0:
+            lo = mid
+        else:
+            hi = mid
+    b = lo
+    seq_start = tl.load(CU + b)
+    seq_actual = tl.load(ACTUAL + b)
+
+    c64 = tl.arange(0, 64)
+    m_perm64 = (c64 & 1) | ((c64 & 2) << 2) | ((c64 & 12) >> 1) | (c64 & -16)
+    rd = tl.arange(0, D)
+    base_h = pid_h.to(tl.int64) * T * D
+
+    if tok0 - seq_start >= seq_actual:
+        floor_s = tl.full([], 1e-30, tl.float32) / E4M3_MAX
+        tl.store(X8S + pid_h.to(tl.int64) * (T // BLK) + pid_m, floor_s)
+        z8 = tl.zeros([64, D], dtype=tl.float8e4nv)
+        z8t = tl.zeros([D, 64], dtype=tl.float8e4nv)
+        for m_sub in tl.static_range(BLK // 64):
+            rc = tok0 + m_sub * 64 + c64
+            tl.store(X8 + base_h + rc.to(tl.int64)[:, None] * D + rd[None, :], z8)
+            tl.store(X8T + base_h + rd.to(tl.int64)[:, None] * T + rc[None, :], z8t)
+        return
+
+    src_start = tl.load(CU_SRC + b)
+    h_in = pid_h.to(tl.int64) * sxh
+
+    if BLK == 64:
+        rm = tok0 + m_perm64
+        rc = tok0 + c64
+        local_m = rm - seq_start
+        valid = local_m < seq_actual
+        xin = (src_start + local_m).to(tl.int64)[:, None] * sxn + h_in + rd.to(tl.int64)[None, :] * sxd
+        x = tl.load(X + xin, mask=valid[:, None], other=0.0).to(tl.float32) * SM
+        amax = tl.max(tl.abs(x))
+        s = tl.maximum(amax, 1e-30) / E4M3_MAX
+        tl.store(X8S + pid_h.to(tl.int64) * (T // BLK) + pid_m, s)
+        q = tl.math.div_rn(x, tl.full([1, 1], 1.0, tl.float32) * s)
+        q8 = tl.minimum(tl.maximum(q, -E4M3_MAX), E4M3_MAX).to(tl.float8e4nv)
+        tl.store(X8 + base_h + rm.to(tl.int64)[:, None] * D + rd[None, :], q8)
+        tl.store(X8T + base_h + rd.to(tl.int64)[:, None] * T + rc[None, :], tl.trans(q8))
+    else:
+        rm0 = tok0 + m_perm64
+        rc0 = tok0 + c64
+        loc0 = rm0 - seq_start
+        v0 = loc0 < seq_actual
+        xin0 = (src_start + loc0).to(tl.int64)[:, None] * sxn + h_in + rd.to(tl.int64)[None, :] * sxd
+        x0 = tl.load(X + xin0, mask=v0[:, None], other=0.0).to(tl.float32) * SM
+
+        rm1 = tok0 + 64 + m_perm64
+        rc1 = tok0 + 64 + c64
+        loc1 = rm1 - seq_start
+        v1 = loc1 < seq_actual
+        xin1 = (src_start + loc1).to(tl.int64)[:, None] * sxn + h_in + rd.to(tl.int64)[None, :] * sxd
+        x1 = tl.load(X + xin1, mask=v1[:, None], other=0.0).to(tl.float32) * SM
+
+        amax = tl.maximum(tl.max(tl.abs(x0)), tl.max(tl.abs(x1)))
+        s = tl.maximum(amax, 1e-30) / E4M3_MAX
+        tl.store(X8S + pid_h.to(tl.int64) * (T // BLK) + pid_m, s)
+        sv = tl.full([1, 1], 1.0, tl.float32) * s
+
+        q0 = tl.minimum(tl.maximum(tl.math.div_rn(x0, sv), -E4M3_MAX), E4M3_MAX).to(tl.float8e4nv)
+        tl.store(X8 + base_h + rm0.to(tl.int64)[:, None] * D + rd[None, :], q0)
+        tl.store(X8T + base_h + rd.to(tl.int64)[:, None] * T + rc0[None, :], tl.trans(q0))
+
+        q1 = tl.minimum(tl.maximum(tl.math.div_rn(x1, sv), -E4M3_MAX), E4M3_MAX).to(tl.float8e4nv)
+        tl.store(X8 + base_h + rm1.to(tl.int64)[:, None] * D + rd[None, :], q1)
+        tl.store(X8T + base_h + rd.to(tl.int64)[:, None] * T + rc1[None, :], tl.trans(q1))
 
 
 @triton.jit
@@ -585,6 +713,17 @@ def quant_q_varlen(
         return Q8, Q8s, Qt
 
     sm = D ** -0.5
+    if want_twin and VARLEN_FUSED_TWIN and blk_q in (64, 128):
+        Qt = torch.empty((H, D, T), device=dev, dtype=torch.float8_e4m3fn)
+        _quant_q_varlen_sigma64_kernel[(T // blk_q, H)](
+            q, cu, cu_src, actual, Q8, Q8s, Qt, T, B,
+            q.stride(0), q.stride(1), q.stride(2),
+            SM=sm, BLK=blk_q, D=D,
+            num_warps=16,
+        )
+        _selfcheck_varlen_twin(("quant_q_varlen_s64", D, blk_q), Q8, Qt)
+        return Q8, Q8s, Qt
+
     fused = want_twin and _producers.FUSED_TWIN
     if fused:
         Qt = torch.empty((H, D, T), device=dev, dtype=torch.float8_e4m3fn)
@@ -594,14 +733,15 @@ def quant_q_varlen(
             SM=sm, BLK=blk_q, D=D, BD=64, WANT_T8=True, TWIN_MODE=_producers.TWIN_MODE,
             num_warps=8,
         )
-        _producers._selfcheck_twin(("quant_q_varlen", H, T, D, blk_q, _producers.TWIN_MODE), Q8, Qt)
+        if not torch.cuda.is_current_stream_capturing():
+            _producers._selfcheck_twin(("quant_q_varlen", H, T, D, blk_q, _producers.TWIN_MODE), Q8, Qt)
         return Q8, Q8s, Qt
 
     _quant_varlen_kernel[(T // blk_q, H)](
         q, Q8s, cu, cu_src, actual, Q8, Q8s, Q8, T, B, H,
         q.stride(0), q.stride(1), q.stride(2),
         SM=sm, BLK=blk_q, D=D, MODE=0, WANT_T8=False,
-        num_warps=8,
+        num_warps=16 if blk_q * D >= 16384 else 8,
     )
     Qt = twin_pi(Q8) if want_twin else None
     return Q8, Q8s, Qt
@@ -615,9 +755,10 @@ def quant_kv_varlen(
     blk_k: int | None = None,
     cu_seqlens_src: torch.Tensor | None = None,
     total_padded: int | None = None,
+    want_kt: bool = True,
 ):
     """Center K per sequence over valid tokens only, force pad to 0.0, and quantize K, V.
-    k, v: (T_src, Hk, D) bf16 -> (K8 [Hk, T_pad, D], K8s [Hk, T_pad//blk_k], kTt [Hk, D, T_pad], V8 [Hk, T_pad, D], V8s [Hk, T_pad//blk_k])."""
+    k, v: (T_src, Hk, D) bf16 -> (K8 [Hk, T_pad, D], K8s [Hk, T_pad//blk_k], kTt [Hk, D, T_pad] | None, V8 [Hk, T_pad, D], V8s [Hk, T_pad//blk_k])."""
     T_src, Hk, D = k.shape
     if v.shape != (T_src, Hk, D):
         raise ValueError(f"delta_matching: K and V shapes must match (got {k.shape} vs {v.shape})")
@@ -628,7 +769,7 @@ def quant_kv_varlen(
     dev = k.device
     K8 = torch.empty((Hk, T, D), device=dev, dtype=torch.float8_e4m3fn)
     K8s = torch.empty((Hk, T // bk), device=dev, dtype=torch.float32)
-    kTt = torch.empty((Hk, D, T), device=dev, dtype=torch.float8_e4m3fn)
+    kTt = torch.empty((Hk, D, T), device=dev, dtype=torch.float8_e4m3fn) if want_kt else None
     V8 = torch.empty((Hk, T, D), device=dev, dtype=torch.float8_e4m3fn)
     V8s = torch.empty((Hk, T // bk), device=dev, dtype=torch.float32)
     if T == 0:
@@ -636,10 +777,10 @@ def quant_kv_varlen(
 
     km = kmean_varlen(k, cu, actual, cu_seqlens_src=cu_src, total_padded=T)
     _quant_kv_varlen_kernel[(T // bk, Hk)](
-        k, v, km, cu, cu_src, actual, K8, K8s, kTt, V8, V8s, T, B, Hk,
+        k, v, km, cu, cu_src, actual, K8, K8s, kTt if want_kt else K8, V8, V8s, T, B, Hk,
         k.stride(0), k.stride(1), k.stride(2),
         v.stride(0), v.stride(1), v.stride(2),
-        BLK=bk, D=D,
+        BLK=bk, D=D, WANT_KT=want_kt,
         num_warps=8,
     )
     return K8, K8s, kTt, V8, V8s
@@ -655,6 +796,7 @@ def quant_qkv_varlen(
     blocks: tuple[int, int] | None = None,
     cu_seqlens_src: torch.Tensor | None = None,
     total_padded: int | None = None,
+    want_kt: bool = True,
 ):
     """Quantize packed or unpadded Q, K, V tensors in single-launch Triton kernels.
     q: (T_src, H, D), k/v: (T_src, Hk, D) bf16 CUDA.
@@ -671,7 +813,7 @@ def quant_qkv_varlen(
         )
         K8, K8s, kTt, V8, V8s = quant_kv_varlen(
             k, v, cu_seqlens_padded, seqlens_actual, blk_k=blk_k,
-            cu_seqlens_src=cu_seqlens_src, total_padded=total_padded,
+            cu_seqlens_src=cu_seqlens_src, total_padded=total_padded, want_kt=want_kt,
         )
     return Q8, Q8s, K8, K8s, V8, V8s, kTt, Qt
 
@@ -776,6 +918,131 @@ def _doq_varlen_kernel(
         tl.store(DLT + pid_h.to(tl.int64) * T + rm, dlt)
 
 
+@triton.jit
+def _doq_varlen_sigma64_kernel(
+    DO,          # bf16 (T_src, H, D) with strides (sdn, sdh, 1)
+    O,           # bf16 (T_src, H, D) with strides (son, soh, 1) (WANT_DELTA only)
+    CU,          # int32 [B + 1] (padded offsets)
+    CU_SRC,      # int32 [B] or [B + 1] (source token start offsets)
+    ACTUAL,      # int32 [B]
+    DO8,         # [H, T, D] e4m3 out
+    DO8S,        # [H, T // BM] fp32 out
+    DLT,         # [H, T] fp32 out (WANT_DELTA)
+    DOT,         # [H, D, T] e4m3 out (WANT_T8), pi-ordered
+    T, B,
+    sdn, sdh,
+    son, soh,
+    BM: tl.constexpr,
+    D: tl.constexpr,
+    WANT_DELTA: tl.constexpr,
+    WANT_T8: tl.constexpr,
+    DELTA_FROM_CODES: tl.constexpr = 0,
+):
+    """Single-load SIGMA-row-ordered dO quantizer + coalesced pi-twin (+ optional bitwise stale delta)."""
+    pid_m = tl.program_id(0)
+    pid_h = tl.program_id(1)
+    tok0 = pid_m * BM
+
+    lo = 0
+    hi = B
+    while lo + 1 < hi:
+        mid = (lo + hi) >> 1
+        if tl.load(CU + mid) <= tok0:
+            lo = mid
+        else:
+            hi = mid
+    b = lo
+    seq_start = tl.load(CU + b)
+    seq_actual = tl.load(ACTUAL + b)
+
+    c64 = tl.arange(0, 64)
+    m_perm64 = (c64 & 1) | ((c64 & 2) << 2) | ((c64 & 12) >> 1) | (c64 & -16) if WANT_T8 else c64
+    rd = tl.arange(0, D)
+    base_h = pid_h.to(tl.int64) * T * D
+
+    if tok0 - seq_start >= seq_actual:
+        floor_s = tl.full([], _TL_TINY, tl.float32) * tl.full([], _TL_INV_E4M3_MAX, tl.float32)
+        tl.store(DO8S + pid_h.to(tl.int64) * (T // BM) + pid_m, floor_s)
+        z8 = tl.zeros([64, D], dtype=tl.float8e4nv)
+        z8t = tl.zeros([D, 64], dtype=tl.float8e4nv)
+        for m_sub in tl.static_range(BM // 64):
+            rc = tok0 + m_sub * 64 + c64
+            tl.store(DO8 + base_h + rc.to(tl.int64)[:, None] * D + rd[None, :], z8)
+            if WANT_T8:
+                tl.store(DOT + base_h + rd.to(tl.int64)[:, None] * T + rc[None, :], z8t)
+            if WANT_DELTA:
+                tl.store(DLT + pid_h.to(tl.int64) * T + rc, tl.zeros([64], dtype=tl.float32))
+        return
+
+    src_start = tl.load(CU_SRC + b)
+    h_d = pid_h.to(tl.int64) * sdh
+    h_o = pid_h.to(tl.int64) * soh
+
+    if BM == 64:
+        rm = tok0 + m_perm64
+        rc = tok0 + c64
+        loc = rm - seq_start
+        v = loc < seq_actual
+        dbase = (src_start + loc).to(tl.int64)[:, None] * sdn + h_d
+        x = tl.load(DO + dbase + rd[None, :], mask=v[:, None], other=0.0).to(tl.float32)
+        amax = tl.max(tl.abs(x))
+        s = tl.maximum(amax, _TL_TINY) * _TL_INV_E4M3_MAX
+        tl.store(DO8S + pid_h.to(tl.int64) * (T // BM) + pid_m, s)
+        sv = tl.full([1, 1], 1.0, tl.float32) * s
+        q8 = tl.minimum(tl.maximum(tl.math.div_rn(x, sv), -_TL_E4M3_MAX), _TL_E4M3_MAX).to(tl.float8e4nv)
+        tl.store(DO8 + base_h + rm.to(tl.int64)[:, None] * D + rd[None, :], q8)
+        if WANT_T8:
+            tl.store(DOT + base_h + rd.to(tl.int64)[:, None] * T + rc[None, :], tl.trans(q8))
+    else:
+        rm0 = tok0 + m_perm64
+        rc0 = tok0 + c64
+        loc0 = rm0 - seq_start
+        v0 = loc0 < seq_actual
+        db0 = (src_start + loc0).to(tl.int64)[:, None] * sdn + h_d
+        x0 = tl.load(DO + db0 + rd[None, :], mask=v0[:, None], other=0.0).to(tl.float32)
+
+        rm1 = tok0 + 64 + m_perm64
+        rc1 = tok0 + 64 + c64
+        loc1 = rm1 - seq_start
+        v1 = loc1 < seq_actual
+        db1 = (src_start + loc1).to(tl.int64)[:, None] * sdn + h_d
+        x1 = tl.load(DO + db1 + rd[None, :], mask=v1[:, None], other=0.0).to(tl.float32)
+
+        amax = tl.maximum(tl.max(tl.abs(x0)), tl.max(tl.abs(x1)))
+        s = tl.maximum(amax, _TL_TINY) * _TL_INV_E4M3_MAX
+        tl.store(DO8S + pid_h.to(tl.int64) * (T // BM) + pid_m, s)
+        sv = tl.full([1, 1], 1.0, tl.float32) * s
+
+        q0 = tl.minimum(tl.maximum(tl.math.div_rn(x0, sv), -_TL_E4M3_MAX), _TL_E4M3_MAX).to(tl.float8e4nv)
+        tl.store(DO8 + base_h + rm0.to(tl.int64)[:, None] * D + rd[None, :], q0)
+        if WANT_T8:
+            tl.store(DOT + base_h + rd.to(tl.int64)[:, None] * T + rc0[None, :], tl.trans(q0))
+
+        q1 = tl.minimum(tl.maximum(tl.math.div_rn(x1, sv), -_TL_E4M3_MAX), _TL_E4M3_MAX).to(tl.float8e4nv)
+        tl.store(DO8 + base_h + rm1.to(tl.int64)[:, None] * D + rd[None, :], q1)
+        if WANT_T8:
+            tl.store(DOT + base_h + rd.to(tl.int64)[:, None] * T + rc1[None, :], tl.trans(q1))
+
+    if WANT_DELTA:
+        # Exact [BM, 64] reduction order matching producers._doq_m17_kernel bitwise (dO hits L1/L2).
+        rm_nat = tok0 + tl.arange(0, BM)
+        loc_nat = rm_nat - seq_start
+        v_nat = loc_nat < seq_actual
+        db_nat = (src_start + loc_nat).to(tl.int64)[:, None] * sdn + h_d
+        ob_nat = (src_start + loc_nat).to(tl.int64)[:, None] * son + h_o
+        dlt = tl.zeros([BM], dtype=tl.float32)
+        for ci in tl.static_range(D // 64):
+            rdc = ci * 64 + tl.arange(0, 64)
+            ov = tl.load(O + ob_nat + rdc[None, :], mask=v_nat[:, None], other=0.0).to(tl.float32)
+            xc = tl.load(DO + db_nat + rdc[None, :], mask=v_nat[:, None], other=0.0).to(tl.float32)
+            if DELTA_FROM_CODES:
+                qc = tl.minimum(tl.maximum(tl.math.div_rn(xc, sv), -_TL_E4M3_MAX), _TL_E4M3_MAX).to(tl.float8e4nv)
+                dlt += tl.sum(qc.to(tl.float32) * sv * ov, axis=1)
+            else:
+                dlt += tl.sum(xc * ov, axis=1)
+        tl.store(DLT + pid_h.to(tl.int64) * T + rm_nat, dlt)
+
+
 def doq_varlen(
     dO: torch.Tensor,
     O: torch.Tensor | None,
@@ -814,11 +1081,25 @@ def doq_varlen(
         dOt = torch.empty((H, D, 0), device=dev, dtype=torch.float8_e4m3fn) if want_twin else None
         return dO8, dO8s, (dlt if want_delta else None), dOt
 
+    o_arg = O if want_delta else dO
+    if VARLEN_FUSED_TWIN and blk_q in (64, 128) and D % 64 == 0:
+        dOt = torch.empty((H, D, T), device=dev, dtype=torch.float8_e4m3fn) if want_twin else dO8
+        with torch.cuda.device(dev):
+            _doq_varlen_sigma64_kernel[(T // blk_q, H)](
+                dO, o_arg, cu, cu_src, actual, dO8, dO8s, dlt, dOt,
+                T, B, dO.stride(0), dO.stride(1), o_arg.stride(0), o_arg.stride(1),
+                BM=blk_q, D=D, WANT_DELTA=want_delta, WANT_T8=want_twin,
+                DELTA_FROM_CODES=1 if (want_delta and delta_from_codes) else 0,
+                num_warps=16,
+            )
+            if want_twin:
+                _selfcheck_varlen_twin(("doq_varlen_s64", D, blk_q, want_delta), dO8, dOt)
+        return dO8, dO8s, (dlt if want_delta else None), (dOt if want_twin else None)
+
     BD = 64 if D % 64 == 0 else D
     num_warps = 16 if blk_q * BD >= 4096 else 8
     fused = want_twin and _producers.FUSED_TWIN
     dOt = torch.empty((H, D, T), device=dev, dtype=torch.float8_e4m3fn) if fused else dO8
-    o_arg = O if want_delta else dO
     with torch.cuda.device(dev):
         _doq_varlen_kernel[(T // blk_q, H)](
             dO, o_arg, cu, cu_src, actual, dO8, dO8s, dlt, dOt,
@@ -829,12 +1110,120 @@ def doq_varlen(
             num_warps=num_warps, num_stages=2,
         )
         if fused:
-            _producers._selfcheck_twin(("doq_varlen", H, T, D, blk_q, want_delta, _producers.TWIN_MODE), dO8, dOt)
+            if not torch.cuda.is_current_stream_capturing():
+                _producers._selfcheck_twin(("doq_varlen", H, T, D, blk_q, want_delta, _producers.TWIN_MODE), dO8, dOt)
         elif want_twin:
             dOt = twin_pi(dO8)
         else:
             dOt = None
     return dO8, dO8s, (dlt if want_delta else None), dOt
+
+
+# ----------------------------------------------------------------------------- Triton Fused GQA dK/dV Fold
+@triton.jit
+def _gqa_fold_dkv_varlen_kernel(
+    DK, DV, OK, OV,
+    T,
+    sk_t, sk_h, sv_t, sv_h,
+    ok_t, ok_h, ov_t, ov_h,
+    N_REP: tl.constexpr,
+    D: tl.constexpr,
+    BT: tl.constexpr,
+):
+    """Fused dK + dV GQA fold in one launch, bitwise matching ATen .reshape(T, Hk, n_rep, D).sum(2)."""
+    pid_t = tl.program_id(0)
+    pid_hk = tl.program_id(1)
+    pid_kv = tl.program_id(2)
+    rt = pid_t * BT + tl.arange(0, BT)
+    mask_t = rt < T
+    rd = tl.arange(0, D)
+
+    if pid_kv == 0:
+        X = DK
+        O = OK
+        st = sk_t
+        sh = sk_h
+        ot = ok_t
+        oh = ok_h
+    else:
+        X = DV
+        O = OV
+        st = sv_t
+        sh = sv_h
+        ot = ov_t
+        oh = ov_h
+
+    base_h = pid_hk * N_REP
+    row_off = rt.to(tl.int64)[:, None] * st + rd.to(tl.int64)[None, :]
+    if N_REP == 2:
+        a0 = tl.load(X + row_off + (base_h + 0).to(tl.int64) * sh, mask=mask_t[:, None], other=0.0).to(tl.float32)
+        a1 = tl.load(X + row_off + (base_h + 1).to(tl.int64) * sh, mask=mask_t[:, None], other=0.0).to(tl.float32)
+        acc = a0 + a1
+    elif N_REP == 4:
+        a0 = tl.load(X + row_off + (base_h + 0).to(tl.int64) * sh, mask=mask_t[:, None], other=0.0).to(tl.float32)
+        a1 = tl.load(X + row_off + (base_h + 1).to(tl.int64) * sh, mask=mask_t[:, None], other=0.0).to(tl.float32)
+        a2 = tl.load(X + row_off + (base_h + 2).to(tl.int64) * sh, mask=mask_t[:, None], other=0.0).to(tl.float32)
+        a3 = tl.load(X + row_off + (base_h + 3).to(tl.int64) * sh, mask=mask_t[:, None], other=0.0).to(tl.float32)
+        acc = ((a0 + a1) + a2) + a3
+    elif N_REP == 8:
+        a0 = tl.load(X + row_off + (base_h + 0).to(tl.int64) * sh, mask=mask_t[:, None], other=0.0).to(tl.float32)
+        a1 = tl.load(X + row_off + (base_h + 1).to(tl.int64) * sh, mask=mask_t[:, None], other=0.0).to(tl.float32)
+        a2 = tl.load(X + row_off + (base_h + 2).to(tl.int64) * sh, mask=mask_t[:, None], other=0.0).to(tl.float32)
+        a3 = tl.load(X + row_off + (base_h + 3).to(tl.int64) * sh, mask=mask_t[:, None], other=0.0).to(tl.float32)
+        a0 = a0 + tl.load(X + row_off + (base_h + 4).to(tl.int64) * sh, mask=mask_t[:, None], other=0.0).to(tl.float32)
+        a1 = a1 + tl.load(X + row_off + (base_h + 5).to(tl.int64) * sh, mask=mask_t[:, None], other=0.0).to(tl.float32)
+        a2 = a2 + tl.load(X + row_off + (base_h + 6).to(tl.int64) * sh, mask=mask_t[:, None], other=0.0).to(tl.float32)
+        a3 = a3 + tl.load(X + row_off + (base_h + 7).to(tl.int64) * sh, mask=mask_t[:, None], other=0.0).to(tl.float32)
+        acc = ((a0 + a1) + a2) + a3
+    else:
+        acc = tl.zeros([BT, D], dtype=tl.float32)
+        for r in tl.static_range(N_REP):
+            acc += tl.load(X + row_off + (base_h + r).to(tl.int64) * sh, mask=mask_t[:, None], other=0.0).to(tl.float32)
+    out_off = rt.to(tl.int64)[:, None] * ot + pid_hk.to(tl.int64) * oh + rd.to(tl.int64)[None, :]
+    tl.store(O + out_off, acc.to(tl.bfloat16), mask=mask_t[:, None])
+
+
+def gqa_fold_dkv_varlen(
+    dk: torch.Tensor,
+    dv: torch.Tensor,
+    n_rep: int,
+    out_k: torch.Tensor | None = None,
+    out_v: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fold per-query-head (T, H, D) dK/dV -> (T, Hk, D) in one fused Triton launch (bitwise ATen .sum(2))."""
+    T, H, D = dk.shape
+    Hk = H // n_rep
+    use_triton = (
+        T >= 1024
+        and n_rep in (2, 4, 8)
+        and D in (128, 256)
+        and dk.dtype == torch.bfloat16
+        and dv.dtype == torch.bfloat16
+        and dk.stride(-1) == 1
+        and dv.stride(-1) == 1
+        and (out_k is None or out_k.stride(-1) == 1)
+        and (out_v is None or out_v.stride(-1) == 1)
+    )
+    if not use_triton:
+        fk = dk.reshape(T, Hk, n_rep, D).sum(2)
+        fv = dv.reshape(T, Hk, n_rep, D).sum(2)
+        if out_k is not None:
+            out_k.copy_(fk)
+            fk = out_k
+        if out_v is not None:
+            out_v.copy_(fv)
+            fv = out_v
+        return fk, fv
+    ok = torch.empty((T, Hk, D), device=dk.device, dtype=dk.dtype) if out_k is None else out_k
+    ov = torch.empty((T, Hk, D), device=dv.device, dtype=dv.dtype) if out_v is None else out_v
+    BT = 16 if D == 128 else 8
+    _gqa_fold_dkv_varlen_kernel[(triton.cdiv(T, BT), Hk, 2)](
+        dk, dv, ok, ov, T,
+        dk.stride(0), dk.stride(1), dv.stride(0), dv.stride(1),
+        ok.stride(0), ok.stride(1), ov.stride(0), ov.stride(1),
+        N_REP=n_rep, D=D, BT=BT, num_warps=4,
+    )
+    return ok, ov
 
 
 def fwd_varlen_fp8(
@@ -998,9 +1387,10 @@ class _DMAttnVarlen(torch.autograd.Function):
         _refuse_bf16dp(ops)
         _check_hd(D, ops)
         sm = D ** -0.5
+        need_bwd = any(ctx.needs_input_grad[:3])
         Q8, Q8s, K8, K8s, V8, V8s, kTt, Qt = quant_qkv_varlen(
-            q, k, v, cu, actual, want_qt=True, blocks=_blocks(D),
-            cu_seqlens_src=cu_src, total_padded=T_pad,
+            q, k, v, cu, actual, want_qt=need_bwd, blocks=_blocks(D),
+            cu_seqlens_src=cu_src, total_padded=T_pad, want_kt=need_bwd,
         )
         q8_v = Q8.view(1, H, T_pad, D).permute(0, 2, 1, 3)
         k8_v = K8.view(1, Hk, T_pad, D).permute(0, 2, 1, 3)
@@ -1022,6 +1412,8 @@ class _DMAttnVarlen(torch.autograd.Function):
         has_slack = cu_slack is not None and seqused_slack is not None
         if has_slack:
             _zero_varlen_slack(O, cu_slack, seqused_slack)
+        if not need_bwd:
+            return O
         ctx.empty = False
         ctx.has_cu_src = cu_src is not None
         ctx.has_slack = has_slack
@@ -1101,8 +1493,7 @@ class _DMAttnVarlen(torch.autograd.Function):
                     *bwd_args, cu, actual, cu_sq, total_padded_sq, sm, ctx.causal,
                 )
             if Hk < H:
-                dk = dk.reshape(T_src, Hk, n_rep, D).sum(2)
-                dv = dv.reshape(T_src, Hk, n_rep, D).sum(2)
+                dk, dv = gqa_fold_dkv_varlen(dk, dv, n_rep)
         else:
             dq, dk, dv = _bwd_varlen_by_head_groups(
                 ops, bwd_args, cu, actual, cu_sq, total_padded_sq, sm,

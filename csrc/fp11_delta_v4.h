@@ -206,6 +206,8 @@ struct DeltaV4 {
         int64_t const* cu_padded_sq = nullptr;
         int64_t total_padded_sq = 0;
         int num_seqs = 0;
+        DML2SwizzleParams l2{};
+        int2 const* tile_map = nullptr;
     };
 
     CUTLASS_DEVICE
@@ -218,6 +220,53 @@ struct DeltaV4 {
 
     CUTLASS_DEVICE
     void operator()(Params const& params, char* smem_buf) {
+        int group = 0, bidh = 0, bidb = 0, m_block_min = 0, m_block_max = 0;
+        int seq_idx = 0;
+        int offset_seq = 0;
+        int padded_len = get<0>(params.shape_Q);
+        int actual_len_q = get<0>(params.shape_Q);
+        int actual_len_k = get<0>(params.shape_K);
+        int nbn_seq = params.nbn;
+        if constexpr (Varlen) {
+            int r = 0;
+            dm_decode_l2_swizzle(params.l2, int(blockIdx.x), r, bidh);
+            bidb = 0;
+            int actual_len = 0;
+            if (params.tile_map != nullptr) {
+                int2 const tm = params.tile_map[r];
+                if (tm.x < 0) { return; }
+                seq_idx = tm.x;
+                group = tm.y;
+                offset_seq = params.cu_seqlens_padded[seq_idx];
+                padded_len = params.cu_seqlens_padded[seq_idx + 1] - offset_seq;
+                actual_len = params.seqlens_actual[seq_idx];
+            } else if (params.num_seqs == 1) {
+                seq_idx = 0;
+                offset_seq = 0;
+                padded_len = params.cu_seqlens_padded[1];
+                actual_len = params.seqlens_actual[0];
+                group = r;
+                if (group * 256 >= actual_len) { return; }
+            } else {
+                int const pos = r * 128;
+                seq_idx = dm_varlen_locate_seq(params.cu_seqlens_padded, params.num_seqs, pos);
+                offset_seq = params.cu_seqlens_padded[seq_idx];
+                padded_len = params.cu_seqlens_padded[seq_idx + 1] - offset_seq;
+                actual_len = params.seqlens_actual[seq_idx];
+                int const local_128 = (pos - offset_seq) / 128;
+                if ((local_128 & 1) != 0 || local_128 * 128 >= actual_len) { return; }
+                group = local_128 / 2;
+            }
+            actual_len_q = actual_len;
+            actual_len_k = actual_len;
+            nbn_seq = (actual_len + kBlockN - 1) / kBlockN;
+            int const nbm_seq = (actual_len + kBlockM - 1) / kBlockM;
+            int const nb0_ = kNbPerCTA * group;
+            m_block_min = Is_causal ? nb0_ : 0;
+            m_block_max = nbm_seq;
+            if (m_block_max <= m_block_min) { return; }
+        }
+
         SharedStorage& shared_storage = *reinterpret_cast<SharedStorage*>(smem_buf);
         int const lane_predicate = cute::elect_one_sync();
         int const warp_idx = cutlass::canonical_warp_idx_sync();
@@ -239,34 +288,8 @@ struct DeltaV4 {
         MainloopPipeline pipeline_qdo(shared_storage.pipelines.pipeline_qdo, pipeline_params, ClusterShape{});
         __syncthreads();
 
-        int group, bidh, bidb, m_block_min, m_block_max;
-        int seq_idx = 0;
-        int offset_seq = 0;
-        int padded_len = get<0>(params.shape_Q);
-        int actual_len_q = get<0>(params.shape_Q);
-        int actual_len_k = get<0>(params.shape_K);
-        int nbn_seq = params.nbn;
         if constexpr (Varlen) {
-            int const g128 = int(blockIdx.x);
-            bidh = int(blockIdx.y);
-            bidb = 0;
-            int const pos = g128 * 128;
-            seq_idx = dm_varlen_locate_seq(params.cu_seqlens_padded, params.num_seqs, pos);
-            offset_seq = params.cu_seqlens_padded[seq_idx];
-            padded_len = params.cu_seqlens_padded[seq_idx + 1] - offset_seq;
-            int const actual_len = params.seqlens_actual[seq_idx];
-            int const local_128 = (pos - offset_seq) / 128;
-            // kGroupN == 256 (two 128-key chunks per CTA): only even local_128 launch a CTA.
-            if ((local_128 & 1) != 0 || local_128 * 128 >= actual_len) { return; }
-            group = local_128 / 2;
-            actual_len_q = actual_len;
-            actual_len_k = actual_len;
-            nbn_seq = (actual_len + kBlockN - 1) / kBlockN;
-            int const nbm_seq = (actual_len + kBlockM - 1) / kBlockM;
-            int const nb0_ = kNbPerCTA * group;
-            m_block_min = Is_causal ? nb0_ : 0;
-            m_block_max = nbm_seq;
-            if (m_block_max <= m_block_min) { return; }
+            // Already decoded and early-exited above before pipeline init / __syncthreads().
         } else if constexpr (FA3FP11_M17_P0MS > 0) {
             // ## FP11-M17 P0MS: one work unit = (bh, group, [m_lo, m_hi)) from the host-built table.
             int const u = blockIdx.x;
@@ -811,7 +834,18 @@ void run_flash_delta_v4_fp11_varlen_d256(Flash_bwd_fp8_params &params, cudaStrea
     if (total_padded == 0 || params.num_seqs == 0) { return; }
     int const nbm = total_padded / Kernel::kBlockM;
     int const nbn = total_padded / Kernel::kBlockN;
-    int const ngroups = total_padded / 128;
+    int const ngroups_128 = total_padded / 128;
+    int max_g = ngroups_128;
+    int2* map_g = nullptr;
+    if (params.num_seqs == 1) {
+        max_g = (total_padded + 255) / 256;
+    } else if (ngroups_128 <= flash::kDMMaxSortTiles && params.varlen_tile_map != nullptr) {
+        max_g = std::min(ngroups_128, total_padded / 256 + params.num_seqs);
+        map_g = reinterpret_cast<int2*>(params.varlen_tile_map);
+        flash::dm_build_p0_d256_tile_map_kernel<Is_causal><<<1, 256, 0, stream>>>(
+            params.cu_seqlens_padded, params.seqlens_actual, params.num_seqs, ngroups_128, max_g, map_g);
+        CHECK_CUDA_KERNEL_LAUNCH();
+    }
 
     typename Kernel::ShapeQKV shape_Q = make_shape(total_padded, params.d, params.h, 1);
     typename Kernel::StrideQKV stride_Q = make_stride(params.q_row_stride, _1{}, params.q_head_stride, params.q_batch_stride);
@@ -832,8 +866,10 @@ void run_flash_delta_v4_fp11_varlen_d256(Flash_bwd_fp8_params &params, cudaStrea
     typename Kernel::TMA_K tma_load_V = make_tma_copy_B_sm90(
         cute::SM90_TMA_LOAD{}, mV, typename Kernel::SmemLayoutK1{}, typename Kernel::TileShape_MNK{}, typename Kernel::ClusterShape{});
 
+    // Q + dO are per query head (2 * total_padded * 256 bytes/head); no dS8 write traffic in Pass 0.
+    int const swizzle = flash::dm_l2_swizzle_pow2(2LL * int64_t(total_padded) * 256, params.h, 48LL * 1024 * 1024);
     typename flash::TileSchedulerArguments scheduler_args {
-        ngroups, params.h, 1, 1, params.h / params.h_k,
+        max_g, params.h, 1, 1, params.h / params.h_k,
         total_padded, total_padded, params.d, params.dv, sizeof(Element),
         params.tile_count_semaphore, nullptr, nullptr
     };
@@ -847,14 +883,15 @@ void run_flash_delta_v4_fp11_varlen_d256(Flash_bwd_fp8_params &params, cudaStrea
         make_shape(total_padded, params.h, 1),
         make_stride(_1{}, int64_t(total_padded), int64_t(params.h) * total_padded),
         params.dlt_part_ptr,
-        nbm, nbn, ngroups, 1,
+        nbm, nbn, max_g, 1,
         Kernel::Scheduler::to_underlying_arguments(scheduler_args),
         nullptr, 0, params.h,
         nullptr, 0, total_padded,
         params.cu_seqlens_padded, params.seqlens_actual,
-        params.cu_padded_sq, params.total_padded_sq, params.num_seqs
+        params.cu_padded_sq, params.total_padded_sq, params.num_seqs,
+        flash::dm_make_l2_swizzle(max_g, params.h, swizzle), map_g
     };
-    dim3 grid_dims(ngroups, params.h, 1);
+    dim3 grid_dims(static_cast<unsigned>(int64_t(max_g) * params.h), 1, 1);
     dim3 block_dims(Kernel::MaxThreadsPerBlock, 1, 1);
     int smem_size = Kernel::SharedStorageSize;
     auto kernel = cutlass::device_kernel<Kernel>;

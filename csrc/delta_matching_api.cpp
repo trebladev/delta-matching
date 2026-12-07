@@ -1121,6 +1121,16 @@ at::Tensor delta_fp8_varlen(
     at::Tensor part = head_size == 256
         ? torch::empty({int64_t(num_heads) * (total_padded_sq / 32)}, opts.dtype(at::kFloat))
         : torch::empty({1}, opts.dtype(at::kFloat));
+    // Tiny GPU-built LPT tile map for num_seqs > 1 (<= 4096 tiles, zero host sync).
+    at::Tensor tile_map;
+    if (num_seqs > 1 && (total_padded / 128) <= 4096) {
+        int64_t const n_ints = head_size == 128
+            ? 2 * (int64_t(total_padded / 256) + std::min<int64_t>(num_seqs, total_padded / 128))
+            : 2 * std::min<int64_t>(total_padded / 128, int64_t(total_padded / 256) + num_seqs);
+        if (n_ints > 0) {
+            tile_map = torch::empty({n_ints}, opts.dtype(at::kInt));
+        }
+    }
 
     Flash_bwd_fp8_params params{};
     params.b = num_seqs;
@@ -1158,6 +1168,7 @@ at::Tensor delta_fp8_varlen(
     params.total_padded_sq = total_padded_sq;
     params.num_seqs = num_seqs;
     params.is_varlen = true;
+    params.varlen_tile_map = tile_map.defined() ? tile_map.data_ptr<int>() : nullptr;
     params.num_sm = at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
     params.arch = 90;
     params.qt_ptr = kt8.data_ptr(); params.kt_ptr = kt8.data_ptr(); params.dot_ptr = kt8.data_ptr();
@@ -1294,6 +1305,17 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> bwd_fp8_varlen_core(
     at::Tensor ds8 = torch::empty({total_tiles, 64, kbn}, opts);
     at::Tensor psi = torch::empty({total_tiles}, opts.dtype(at::kFloat));
     at::Tensor dq_accum = torch::empty({4}, opts.dtype(at::kFloat));
+    // Tiny GPU-built LPT tile maps for Pass 1 (nb_map) and Pass 2 (mb_map) when num_seqs > 1.
+    at::Tensor tile_map;
+    if (num_seqs > 1) {
+        int const total_nb = total_padded / kbn;
+        int const total_mb = total_padded / 64;
+        int64_t const n_ints = (total_nb <= 4096 ? int64_t(total_nb) * 2 : 0)
+                             + (total_mb <= 4096 ? int64_t(total_mb) * 2 : 0);
+        if (n_ints > 0) {
+            tile_map = torch::empty({n_ints}, opts.dtype(at::kInt));
+        }
+    }
 
     Flash_bwd_fp8_params params{};
     params.b = num_seqs;
@@ -1338,6 +1360,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> bwd_fp8_varlen_core(
     params.total_padded_sq = total_padded_sq;
     params.num_seqs = num_seqs;
     params.is_varlen = true;
+    params.varlen_tile_map = tile_map.defined() ? tile_map.data_ptr<int>() : nullptr;
     params.num_sm = at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
     params.arch = 90;
     params.qt_ptr = qt8.data_ptr(); params.kt_ptr = kt8.data_ptr(); params.dot_ptr = dot8.data_ptr();

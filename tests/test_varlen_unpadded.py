@@ -256,3 +256,46 @@ def test_flash_attn_varlen_func_fa2_fa3_alignment_and_cudagraph():
     assert torch.equal(dq_c, dq0)
     assert torch.equal(dk_c, dk0)
     assert torch.equal(dv_c, dv0)
+
+
+@pytest.mark.parametrize("D", [128, 256])
+@pytest.mark.parametrize("n_rep", [2, 4, 8])
+def test_gqa_fold_dkv_varlen_bitwise(D, n_rep):
+    """Fused Triton GQA dK/dV fold must match ATen .reshape(...).sum(2) bitwise at T >= 1024."""
+    from delta_matching.varlen import gqa_fold_dkv_varlen
+    dev = "cuda"
+    T = 1537
+    Hk = 4
+    H = Hk * n_rep
+    g = torch.Generator(device="cpu").manual_seed(D * 10 + n_rep)
+    dk = torch.randn((T, H, D), generator=g).to(dev, BF)
+    dv = torch.randn((T, H, D), generator=g).to(dev, BF)
+    dk[0, :, 0] = -0.0
+    rk = dk.reshape(T, Hk, n_rep, D).sum(2)
+    rv = dv.reshape(T, Hk, n_rep, D).sum(2)
+    ok, ov = gqa_fold_dkv_varlen(dk, dv, n_rep)
+    assert torch.equal(ok, rk)
+    assert torch.equal(ov, rv)
+    # Also test writing directly into a strided head slice (used by split.py inline fold)
+    buf_k = torch.empty((T, Hk * 2, D), device=dev, dtype=BF)
+    buf_v = torch.empty((T, Hk * 2, D), device=dev, dtype=BF)
+    gqa_fold_dkv_varlen(dk, dv, n_rep, out_k=buf_k[:, 1:1 + Hk], out_v=buf_v[:, 1:1 + Hk])
+    assert torch.equal(buf_k[:, 1:1 + Hk], rk)
+    assert torch.equal(buf_v[:, 1:1 + Hk], rv)
+
+
+@pytest.mark.parametrize("D", [128, 256])
+def test_varlen_nograd_inference_bitwise_matches_grad(D):
+    """Under torch.no_grad() (skipping Qt/kTt), forward output must match grad-enabled forward bitwise."""
+    H, Hk = (16, 4) if D == 256 else (32, 8)
+    lens = [130, 0, 513, 256, 65]
+    (q_u, k_u, v_u, _, cu_u), _ = _make_unpadded_and_packed(lens, H, Hk, D, seed=1234 + D)
+    plan = make_varlen_plan(cu_u, head_dim=D, sort_lpt=True)
+    qr = q_u.detach().clone().requires_grad_(True)
+    kr = k_u.detach().clone().requires_grad_(True)
+    vr = v_u.detach().clone().requires_grad_(True)
+    o_grad = dm_attn_varlen_func(qr, kr, vr, cu_u, causal=True, mode="matched", plan=plan)
+    with torch.no_grad():
+        o_infer = dm_attn_varlen_func(q_u, k_u, v_u, cu_u, causal=True, mode="matched", plan=plan)
+    assert torch.equal(o_infer, o_grad)
+

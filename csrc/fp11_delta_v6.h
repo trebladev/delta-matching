@@ -181,6 +181,8 @@ struct DeltaV6 {
         int const* seqlens_actual = nullptr;
         int num_seqs = 0;
         int total_padded = 0;
+        DML2SwizzleParams l2{};
+        int2 const* tile_map = nullptr;
     };
 
     CUTLASS_DEVICE
@@ -193,6 +195,62 @@ struct DeltaV6 {
 
     CUTLASS_DEVICE
     void operator()(Params const& params, char* smem_buf) {
+        int bh = 0, bidb = 0, bidh = 0, p = 0;
+        int offset_seq = 0;
+        int seqlen_q = get<0>(params.shape_Q);
+        int seqlen_k = get<0>(params.shape_K);
+        int nbn_seq = params.nbn;
+        if constexpr (Varlen) {
+            int r = 0;
+            dm_decode_l2_swizzle(params.l2, int(blockIdx.x), r, bidh);
+            bh = bidh;
+            bidb = 0;
+            int actual_len = 0;
+            if (params.tile_map != nullptr) {
+                int2 const tm = params.tile_map[r];
+                if (tm.x < 0) { return; }
+                int const seq_idx = tm.x;
+                p = tm.y;
+                offset_seq = params.cu_seqlens_padded[seq_idx];
+                actual_len = params.seqlens_actual[seq_idx];
+            } else if (params.num_seqs == 1) {
+                offset_seq = 0;
+                actual_len = params.seqlens_actual[0];
+                if constexpr (kNWG == 4) {
+                    p = Is_causal ? (params.npairs - 1 - r) : r;
+                } else {
+                    p = (params.total_padded / 128) - 1;
+                }
+            } else {
+                int const pos = r * 128;
+                int const seq_idx = dm_varlen_locate_seq(params.cu_seqlens_padded, params.num_seqs, pos);
+                offset_seq = params.cu_seqlens_padded[seq_idx];
+                int const padded_len = params.cu_seqlens_padded[seq_idx + 1] - offset_seq;
+                actual_len = params.seqlens_actual[seq_idx];
+                int const local_fwd = pos - offset_seq;
+                int const local = Is_causal ? (padded_len - 128 - local_fwd) : local_fwd;
+                if constexpr (kNWG == 4) {
+                    if ((local & 255) != 0 || local + 256 > padded_len) { return; }
+                } else {
+                    if ((local & ~255) + 256 <= padded_len) { return; }
+                }
+                p = local / kRowsCTA;
+            }
+            seqlen_q = actual_len;
+            seqlen_k = actual_len;
+            nbn_seq = (actual_len + kBlockN - 1) / kBlockN;
+        } else {
+            // CTA = (m-pair p, bh). 1-D grid (p_idx * n_bh + bh) so npairs is not bound by
+            // gridDim.y (65535); x-fastest order still sends the longest row blocks of all heads first.
+            int const n_bh = params.num_batch * params.num_heads;
+            int const p_idx = int(blockIdx.x) / n_bh;
+            bh = int(blockIdx.x) - p_idx * n_bh;
+            p = params.npairs - 1 - p_idx;
+            bidb = bh / params.num_heads;
+            bidh = bh - bidb * params.num_heads;
+        }
+        int const bidh_kv = params.qhead_per_khead_divmod.divide(bidh);
+
         SharedStorage& shared_storage = *reinterpret_cast<SharedStorage*>(smem_buf);
         int const lane_predicate = cute::elect_one_sync();
         int const warp_idx = cutlass::canonical_warp_idx_sync();
@@ -212,43 +270,6 @@ struct DeltaV6 {
         }
         MainloopPipeline pipeline_kv(shared_storage.pipelines.pipeline_kv, pipeline_params, ClusterShape{});
         __syncthreads();
-
-        // CTA = (m-pair p, bh). 1-D grid (p_idx * n_bh + bh) so npairs is not bound by
-        // gridDim.y (65535); x-fastest order still sends the longest row blocks of all heads first.
-        int const n_bh = Varlen ? params.num_heads : (params.num_batch * params.num_heads);
-        int const p_idx = int(blockIdx.x) / n_bh;
-        int const bh = int(blockIdx.x) - p_idx * n_bh;
-        int const p_global = Varlen ? p_idx : (params.npairs - 1 - p_idx);
-        int const bidb = Varlen ? 0 : (bh / params.num_heads);
-        int const bidh = Varlen ? bh : (bh - bidb * params.num_heads);
-        int const bidh_kv = params.qhead_per_khead_divmod.divide(bidh);
-        int p = p_global;
-        int offset_seq = 0;
-        int seqlen_q = get<0>(params.shape_Q);
-        int seqlen_k = get<0>(params.shape_K);
-        int nbn_seq = params.nbn;
-        if constexpr (Varlen) {
-            // Grid is always 128-row (ALIGN) so packed sequences that start at 128
-            // still get a CTA. Seq-ascending + intra-seq causal-descending gives
-            // cross-sequence LPT when sequences are ordered longest-first.
-            // kNWG=4 claims sequence-local 256-row windows; kNWG=2 covers leftovers.
-            int const pos = p_global * 128;
-            int const seq_idx = dm_varlen_locate_seq(params.cu_seqlens_padded, params.num_seqs, pos);
-            offset_seq = params.cu_seqlens_padded[seq_idx];
-            int const padded_len = params.cu_seqlens_padded[seq_idx + 1] - offset_seq;
-            int const actual_len = params.seqlens_actual[seq_idx];
-            int const local_fwd = pos - offset_seq;
-            int const local = Is_causal ? (padded_len - 128 - local_fwd) : local_fwd;
-            if constexpr (kNWG == 4) {
-                if ((local & 255) != 0 || local + 256 > padded_len) { return; }
-            } else {
-                if ((local & ~255) + 256 <= padded_len) { return; }
-            }
-            p = local / kRowsCTA;
-            seqlen_q = actual_len;
-            seqlen_k = actual_len;
-            nbn_seq = (actual_len + kBlockN - 1) / kBlockN;
-        }
         // Keys this CTA's rows attend to: causal -> up to the last row's diagonal (seqlen_q == seqlen_k is the certified
         // configuration; the general FA3 offset seqlen_k - seqlen_q is kept), else all.
         int n_block_max = nbn_seq;
@@ -745,16 +766,17 @@ void run_flash_delta_v6_fp11_hd128(Flash_bwd_fp8_params &params, cudaStream_t st
     }
 }
 
-// Varlen pass 0: 128-row grid (ALIGN). kNWG=4 CTAs take sequence-local 256-row
-// windows; kNWG=2 covers leftovers. Dual launch, complementary skip in-kernel.
+// Varlen pass 0: compact globally LPT-sorted grids for kNWG=4 (<= T/256) and kNWG=2 (<= min(B, T/128)).
 template <bool Is_causal, int kNWG>
-void run_flash_delta_v6_fp11_varlen_hd128_w(Flash_bwd_fp8_params &params, cudaStream_t stream) {
+void run_flash_delta_v6_fp11_varlen_hd128_w(
+    Flash_bwd_fp8_params &params, cudaStream_t stream, int npairs, int2 const* tile_map
+) {
     using Kernel = flash::DeltaV6<Is_causal, kNWG, false, true>;
     using Element = typename Kernel::Element;
     using namespace cute;
     constexpr int kGridStride = 128;
     int const total_padded = params.seqlen_q;
-    if (total_padded == 0 || params.num_seqs == 0) { return; }
+    if (total_padded == 0 || params.num_seqs == 0 || npairs <= 0) { return; }
     if (total_padded % kGridStride != 0 || params.seqlen_k != total_padded) {
         fprintf(stderr, "[delta_matching pass 0 varlen] total_padded must be a %d-multiple (got %d, %d)\n",
                 kGridStride, total_padded, params.seqlen_k);
@@ -762,7 +784,6 @@ void run_flash_delta_v6_fp11_varlen_hd128_w(Flash_bwd_fp8_params &params, cudaSt
     }
     int const nbm = total_padded / Kernel::kBlockM;
     int const nbn = total_padded / Kernel::kBlockN;
-    int const npairs = total_padded / kGridStride;
     typename Kernel::ShapeQKV shape_Q = make_shape(total_padded, params.d, params.h, 1);
     typename Kernel::StrideQKV stride_Q = make_stride(params.q_row_stride, _1{}, params.q_head_stride, params.q_batch_stride);
     typename Kernel::StrideQKV stride_dO = make_stride(params.do_row_stride, _1{}, params.do_head_stride, params.do_batch_stride);
@@ -781,6 +802,8 @@ void run_flash_delta_v6_fp11_varlen_hd128_w(Flash_bwd_fp8_params &params, cudaSt
         cute::SM90_TMA_LOAD{}, mK, typename Kernel::SmemLayoutK1{}, typename Kernel::TileShape_MNK{}, typename Kernel::ClusterShape{});
     typename Kernel::TMA_K tma_load_V = make_tma_copy_B_sm90(
         cute::SM90_TMA_LOAD{}, mV, typename Kernel::SmemLayoutK1{}, typename Kernel::TileShape_MNK{}, typename Kernel::ClusterShape{});
+    // K + V are shared per KV head (2 * total_padded * 128 bytes/KV-head).
+    int const swizzle = flash::dm_l2_kv_head_swizzle(2LL * int64_t(total_padded) * 128, params.h, params.h_k);
     typename Kernel::Params kp {
         shape_Q, shape_K,
         cutlass::FastDivmod(params.h / params.h_k),
@@ -792,7 +815,8 @@ void run_flash_delta_v6_fp11_varlen_hd128_w(Flash_bwd_fp8_params &params, cudaSt
         make_stride(_1{}, int64_t(total_padded), int64_t(params.h) * total_padded),
         params.dlt_ptr, nullptr,
         nbm, nbn, npairs, 1, params.h,
-        params.cu_seqlens_padded, params.seqlens_actual, params.num_seqs, total_padded
+        params.cu_seqlens_padded, params.seqlens_actual, params.num_seqs, total_padded,
+        flash::dm_make_l2_swizzle(npairs, params.h, swizzle), tile_map
     };
     int64_t const grid_x = int64_t(npairs) * params.h;
     if (grid_x <= 0 || grid_x > 0x7fffffff) {
@@ -813,6 +837,36 @@ void run_flash_delta_v6_fp11_varlen_hd128_w(Flash_bwd_fp8_params &params, cudaSt
 
 template <bool Is_causal>
 void run_flash_delta_v6_fp11_varlen_hd128(Flash_bwd_fp8_params &params, cudaStream_t stream) {
-    run_flash_delta_v6_fp11_varlen_hd128_w<Is_causal, 4>(params, stream);
-    run_flash_delta_v6_fp11_varlen_hd128_w<Is_causal, 2>(params, stream);
+    int const total_padded = params.seqlen_q;
+    if (total_padded == 0 || params.num_seqs == 0) { return; }
+    int const total_p128 = total_padded / 128;
+    if (params.num_seqs == 1) {
+        int const n4 = total_padded / 256;
+        if (n4 > 0) {
+            run_flash_delta_v6_fp11_varlen_hd128_w<Is_causal, 4>(params, stream, n4, nullptr);
+        }
+        if ((total_padded % 256) != 0) {
+            run_flash_delta_v6_fp11_varlen_hd128_w<Is_causal, 2>(params, stream, 1, nullptr);
+        }
+        return;
+    }
+    if (total_p128 <= flash::kDMMaxSortTiles && params.varlen_tile_map != nullptr) {
+        int const max_p4 = total_padded / 256;
+        int const max_p2 = std::min(params.num_seqs, total_p128);
+        int2* const map4 = max_p4 > 0 ? reinterpret_cast<int2*>(params.varlen_tile_map) : nullptr;
+        int2* const map2 = max_p2 > 0 ? reinterpret_cast<int2*>(params.varlen_tile_map + max_p4 * 2) : nullptr;
+        flash::dm_build_p0_d128_tile_maps_kernel<Is_causal><<<2, 256, 0, stream>>>(
+            params.cu_seqlens_padded, params.seqlens_actual, params.num_seqs,
+            total_p128, max_p4, max_p2, map4, map2);
+        CHECK_CUDA_KERNEL_LAUNCH();
+        if (max_p4 > 0) {
+            run_flash_delta_v6_fp11_varlen_hd128_w<Is_causal, 4>(params, stream, max_p4, map4);
+        }
+        if (max_p2 > 0) {
+            run_flash_delta_v6_fp11_varlen_hd128_w<Is_causal, 2>(params, stream, max_p2, map2);
+        }
+        return;
+    }
+    run_flash_delta_v6_fp11_varlen_hd128_w<Is_causal, 4>(params, stream, total_p128, nullptr);
+    run_flash_delta_v6_fp11_varlen_hd128_w<Is_causal, 2>(params, stream, total_p128, nullptr);
 }

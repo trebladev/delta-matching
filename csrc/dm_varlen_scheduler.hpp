@@ -244,41 +244,354 @@ int64_t dm_varlen_ds_row_offset(int mb, int nbn_seq) {
     }
 }
 
-// Single-tile (non-persistent) varlen backward scheduler.
+// Compute power-of-2 L2 swizzle factor in [1, max_units] keeping working set <= l2_bytes.
+inline int dm_l2_swizzle_pow2(int64_t bytes_per_unit, int max_units, int64_t l2_bytes = 32LL * 1024 * 1024) {
+    if (max_units <= 1) { return 1; }
+    if (bytes_per_unit <= 0 || bytes_per_unit >= l2_bytes) { return 1; }
+    int64_t const fit = l2_bytes / bytes_per_unit;
+    int sw = 1;
+    while ((sw << 1) <= fit && (sw << 1) <= max_units) { sw <<= 1; }
+    return sw;
+}
+
+// Compute query-head L2 swizzle for kernels sharing per-KV-head tensors (Pass 2 Kt, Pass 0 K/V).
+inline int dm_l2_kv_head_swizzle(int64_t bytes_per_kv_head, int num_heads, int num_heads_k, int64_t l2_bytes = 32LL * 1024 * 1024) {
+    int const n_rep = num_heads_k > 0 ? (num_heads / num_heads_k) : 1;
+    int const kv_sw = dm_l2_swizzle_pow2(bytes_per_kv_head, num_heads_k, l2_bytes);
+    int const sw = kv_sw * n_rep;
+    return sw < num_heads ? sw : num_heads;
+}
+
+struct DML2SwizzleParams {
+    int num_block;
+    int num_head;
+    int swizzle;
+    int num_sec_full;
+    cutlass::FastDivmod sec_divmod;
+    cutlass::FastDivmod swizzle_divmod;
+    cutlass::FastDivmod swizzle_rem_divmod;
+};
+
+inline DML2SwizzleParams dm_make_l2_swizzle(int num_block, int num_head, int swizzle) {
+    if (swizzle < 1) { swizzle = 1; }
+    if (swizzle > num_head) { swizzle = num_head; }
+    int const num_sec_full = num_head / swizzle;
+    int const rem = num_head % swizzle;
+    return {
+        num_block,
+        num_head,
+        swizzle,
+        num_sec_full,
+        cutlass::FastDivmod(swizzle * num_block),
+        cutlass::FastDivmod(swizzle),
+        cutlass::FastDivmod(rem > 0 ? rem : 1),
+    };
+}
+
+CUTLASS_DEVICE
+void dm_decode_l2_swizzle(DML2SwizzleParams const& p, int tile_idx, int& r, int& bidh) {
+    int l2_mod = 0;
+    int const sec = p.sec_divmod.divmod(l2_mod, tile_idx);
+    int h_in_sec = 0;
+    if (sec < p.num_sec_full) {
+        r = p.swizzle_divmod.divmod(h_in_sec, l2_mod);
+    } else {
+        r = p.swizzle_rem_divmod.divmod(h_in_sec, l2_mod);
+    }
+    bidh = sec * p.swizzle + h_in_sec;
+}
+
+static constexpr int kDMMaxSortTiles = 4096;
+
+// In-CTA bitonic sort ascending on s[0..P-1] where P is a power of 2 <= kDMMaxSortTiles.
+CUTLASS_DEVICE
+void dm_block_bitonic_sort_u32(uint32_t* s, int P, int tid) {
+    for (int k = 2; k <= P; k <<= 1) {
+        for (int j = k >> 1; j > 0; j >>= 1) {
+            for (int idx = tid; idx < (P >> 1); idx += 256) {
+                int const i = ((idx & ~(j - 1)) << 1) | (idx & (j - 1));
+                int const ixj = i | j;
+                uint32_t const a = s[i];
+                uint32_t const b = s[ixj];
+                bool const asc = (i & k) == 0;
+                if (asc ? (a > b) : (a < b)) {
+                    s[i] = b;
+                    s[ixj] = a;
+                }
+            }
+            __syncthreads();
+        }
+    }
+}
+
+CUTLASS_DEVICE
+int dm_next_pow2(int n) {
+    int p = 1;
+    while (p < n) { p <<= 1; }
+    return p;
+}
+
+// 2-CTA GPU builder for varlen backward Pass 1 (CTA 0: nb_map) and Pass 2 (CTA 1: mb_map).
+// Sorts global tiles descending by causal/full work (ties: seq_idx asc, local block asc).
+template <int kBlockN, bool Is_causal>
+__global__ void __launch_bounds__(256, 1)
+dm_build_bwd_tile_maps_kernel(
+    int const* __restrict__ cu_seqlens_padded,
+    int const* __restrict__ seqlens_actual,
+    int num_seqs,
+    int total_nb,
+    int total_mb,
+    int2* __restrict__ nb_map,
+    int2* __restrict__ mb_map
+) {
+    __shared__ uint32_t s[kDMMaxSortTiles];
+    int const tid = int(threadIdx.x);
+    if (blockIdx.x == 0) {
+        if (nb_map == nullptr || total_nb <= 0 || total_nb > kDMMaxSortTiles) { return; }
+        int const P = dm_next_pow2(total_nb);
+        for (int idx = tid; idx < P; idx += 256) {
+            if (idx < total_nb) {
+                int const pos = idx * kBlockN;
+                int const b = dm_varlen_locate_seq(cu_seqlens_padded, num_seqs, pos);
+                int const local_nb = (pos - cu_seqlens_padded[b]) / kBlockN;
+                int const actual = seqlens_actual[b];
+                int work = 0;
+                if (local_nb * kBlockN < actual) {
+                    int const nbm_act = (actual + 63) / 64;
+                    int const m_min = Is_causal ? ((local_nb * kBlockN) / 64) : 0;
+                    work = nbm_act > m_min ? (nbm_act - m_min) : 0;
+                }
+                uint32_t const inv_work = 65535u - uint32_t(work < 65535 ? work : 65535);
+                s[idx] = (inv_work << 16) | uint32_t(idx);
+            } else {
+                s[idx] = 0xFFFFFFFFu;
+            }
+        }
+        __syncthreads();
+        if (P > 1) { dm_block_bitonic_sort_u32(s, P, tid); }
+        for (int r = tid; r < total_nb; r += 256) {
+            int const g = int(s[r] & 0xFFFFu);
+            int const pos = g * kBlockN;
+            int const b = dm_varlen_locate_seq(cu_seqlens_padded, num_seqs, pos);
+            int local_nb = (pos - cu_seqlens_padded[b]) / kBlockN;
+            if (local_nb * kBlockN >= seqlens_actual[b]) { local_nb = -1; }
+            nb_map[r] = make_int2(b, local_nb);
+        }
+    } else {
+        if (mb_map == nullptr || total_mb <= 0 || total_mb > kDMMaxSortTiles) { return; }
+        int const P = dm_next_pow2(total_mb);
+        for (int idx = tid; idx < P; idx += 256) {
+            if (idx < total_mb) {
+                int const pos = idx * 64;
+                int const b = dm_varlen_locate_seq(cu_seqlens_padded, num_seqs, pos);
+                int const local_mb = (pos - cu_seqlens_padded[b]) / 64;
+                int const actual = seqlens_actual[b];
+                int work = 0;
+                if (local_mb * 64 < actual) {
+                    int const nbn_act = (actual + kBlockN - 1) / kBlockN;
+                    work = Is_causal ? min(((local_mb + 1) * 64 - 1) / kBlockN + 1, nbn_act) : nbn_act;
+                }
+                uint32_t const inv_work = 65535u - uint32_t(work < 65535 ? work : 65535);
+                s[idx] = (inv_work << 16) | uint32_t(idx);
+            } else {
+                s[idx] = 0xFFFFFFFFu;
+            }
+        }
+        __syncthreads();
+        if (P > 1) { dm_block_bitonic_sort_u32(s, P, tid); }
+        for (int r = tid; r < total_mb; r += 256) {
+            int const g = int(s[r] & 0xFFFFu);
+            int const pos = g * 64;
+            int const b = dm_varlen_locate_seq(cu_seqlens_padded, num_seqs, pos);
+            int const local_mb = (pos - cu_seqlens_padded[b]) / 64;
+            mb_map[r] = make_int2(b, local_mb);
+        }
+    }
+}
+
+// 2-CTA GPU builder for varlen D=128 Pass 0: CTA 0 builds compact LPT map4 (kNWG=4), CTA 1 builds map2 (kNWG=2).
+template <bool Is_causal>
+__global__ void __launch_bounds__(256, 1)
+dm_build_p0_d128_tile_maps_kernel(
+    int const* __restrict__ cu_seqlens_padded,
+    int const* __restrict__ seqlens_actual,
+    int num_seqs,
+    int total_p128,
+    int max_p4,
+    int max_p2,
+    int2* __restrict__ map4,
+    int2* __restrict__ map2
+) {
+    __shared__ uint32_t s[kDMMaxSortTiles];
+    int const tid = int(threadIdx.x);
+    if (total_p128 <= 0 || total_p128 > kDMMaxSortTiles) { return; }
+    int const P = dm_next_pow2(total_p128);
+    if (blockIdx.x == 0) {
+        if (map4 == nullptr || max_p4 <= 0) { return; }
+        for (int idx = tid; idx < P; idx += 256) {
+            uint32_t kv = 0xFFFFFFFFu;
+            if (idx < total_p128) {
+                int const pos = idx * 128;
+                int const b = dm_varlen_locate_seq(cu_seqlens_padded, num_seqs, pos);
+                int const start = cu_seqlens_padded[b];
+                int const padded_len = cu_seqlens_padded[b + 1] - start;
+                int const local = pos - start;
+                if ((local & 255) == 0 && local + 256 <= padded_len) {
+                    int const actual = seqlens_actual[b];
+                    int const key_end = Is_causal ? min(local + 256, actual) : actual;
+                    int const nst = (key_end + 127) / 128;
+                    int const work = nst > 0 ? nst : 1;
+                    uint32_t const inv_work = 65535u - uint32_t(work < 65535 ? work : 65535);
+                    kv = (inv_work << 16) | uint32_t(idx);
+                }
+            }
+            s[idx] = kv;
+        }
+        __syncthreads();
+        if (P > 1) { dm_block_bitonic_sort_u32(s, P, tid); }
+        for (int r = tid; r < max_p4; r += 256) {
+            uint32_t const kv = s[r];
+            if (kv == 0xFFFFFFFFu) {
+                map4[r] = make_int2(-1, -1);
+            } else {
+                int const g = int(kv & 0xFFFFu);
+                int const pos = g * 128;
+                int const b = dm_varlen_locate_seq(cu_seqlens_padded, num_seqs, pos);
+                int const p = (pos - cu_seqlens_padded[b]) / 256;
+                map4[r] = make_int2(b, p);
+            }
+        }
+    } else {
+        if (map2 == nullptr || max_p2 <= 0) { return; }
+        for (int idx = tid; idx < P; idx += 256) {
+            uint32_t kv = 0xFFFFFFFFu;
+            if (idx < total_p128) {
+                int const pos = idx * 128;
+                int const b = dm_varlen_locate_seq(cu_seqlens_padded, num_seqs, pos);
+                int const start = cu_seqlens_padded[b];
+                int const padded_len = cu_seqlens_padded[b + 1] - start;
+                int const local = pos - start;
+                if ((local & ~255) + 256 > padded_len) {
+                    int const actual = seqlens_actual[b];
+                    int const key_end = Is_causal ? min(local + 128, actual) : actual;
+                    int const nst = (key_end + 127) / 128;
+                    int const work = nst > 0 ? nst : 1;
+                    uint32_t const inv_work = 65535u - uint32_t(work < 65535 ? work : 65535);
+                    kv = (inv_work << 16) | uint32_t(idx);
+                }
+            }
+            s[idx] = kv;
+        }
+        __syncthreads();
+        if (P > 1) { dm_block_bitonic_sort_u32(s, P, tid); }
+        for (int r = tid; r < max_p2; r += 256) {
+            uint32_t const kv = s[r];
+            if (kv == 0xFFFFFFFFu) {
+                map2[r] = make_int2(-1, -1);
+            } else {
+                int const g = int(kv & 0xFFFFu);
+                int const pos = g * 128;
+                int const b = dm_varlen_locate_seq(cu_seqlens_padded, num_seqs, pos);
+                int const p = (pos - cu_seqlens_padded[b]) / 128;
+                map2[r] = make_int2(b, p);
+            }
+        }
+    }
+}
+
+// 1-CTA GPU builder for varlen D=256 Pass 0 (DeltaV4, kGroupN=256): compact LPT map[max_g].
+template <bool Is_causal>
+__global__ void __launch_bounds__(256, 1)
+dm_build_p0_d256_tile_map_kernel(
+    int const* __restrict__ cu_seqlens_padded,
+    int const* __restrict__ seqlens_actual,
+    int num_seqs,
+    int ngroups_128,
+    int max_g,
+    int2* __restrict__ map_g
+) {
+    __shared__ uint32_t s[kDMMaxSortTiles];
+    int const tid = int(threadIdx.x);
+    if (map_g == nullptr || ngroups_128 <= 0 || ngroups_128 > kDMMaxSortTiles || max_g <= 0) { return; }
+    int const P = dm_next_pow2(ngroups_128);
+    for (int idx = tid; idx < P; idx += 256) {
+        uint32_t kv = 0xFFFFFFFFu;
+        if (idx < ngroups_128) {
+            int const pos = idx * 128;
+            int const b = dm_varlen_locate_seq(cu_seqlens_padded, num_seqs, pos);
+            int const start = cu_seqlens_padded[b];
+            int const local_128 = (pos - start) / 128;
+            int const actual = seqlens_actual[b];
+            if ((local_128 & 1) == 0 && local_128 * 128 < actual) {
+                int const nbm_seq = (actual + 63) / 64;
+                int const m_min = Is_causal ? (local_128 * 2) : 0;
+                int const work = nbm_seq - m_min;
+                if (work > 0) {
+                    uint32_t const inv_work = 65535u - uint32_t(work < 65535 ? work : 65535);
+                    kv = (inv_work << 16) | uint32_t(idx);
+                }
+            }
+        }
+        s[idx] = kv;
+    }
+    __syncthreads();
+    if (P > 1) { dm_block_bitonic_sort_u32(s, P, tid); }
+    for (int r = tid; r < max_g; r += 256) {
+        uint32_t const kv = s[r];
+        if (kv == 0xFFFFFFFFu) {
+            map_g[r] = make_int2(-1, -1);
+        } else {
+            int const g = int(kv & 0xFFFFu);
+            int const pos = g * 128;
+            int const b = dm_varlen_locate_seq(cu_seqlens_padded, num_seqs, pos);
+            int const group = (pos - cu_seqlens_padded[b]) / 256;
+            map_g[r] = make_int2(b, group);
+        }
+    }
+}
+
+// Single-tile (non-persistent) varlen backward scheduler with L2 head swizzle + global LPT tile map.
 // Eliminates persistent smem_k/v vs epilogue smem_dk/dv union races and needs no
 // tile_count_semaphore memset or host sync (100% CUDA-Graph compatible).
-// Grid: (total_padded / kBlockN, num_head, 1). Causal: smaller n_block has more
-// Q work, so n_block increases with blockIdx.x (same LPT as dense Pass 1).
+// 1-D grid: (total_padded / kBlockN * num_head, 1, 1).
+// Outer: L2 head sections of size `swizzle` (keeping active Q/dO/Qt/dOt <= 32 MB in L2);
+// Middle: globally LPT-sorted key block rank r (longest causal work first across all sequences);
+// Inner: heads within the L2 section (sharing KV heads and finishing in parallel).
 template <int kBlockN, bool Is_causal>
 class DMVarlenSingleTileBwdScheduler {
 public:
     using SharedStorage = int;
 
     struct Params {
-        int num_block;
-        int num_head;
+        int total_tiles;
+        DML2SwizzleParams l2;
         int num_batch;
         int const* cu_seqlens;
         int const* seqused;
+        int2 const* tile_map;   // Optional [num_block] {bidb, local_nb} in global LPT order
     };
 
     static Params
     to_underlying_arguments(TileSchedulerArguments const& args) {
         assert(args.cu_seqlens != nullptr);
         assert(args.seqused != nullptr);
+        // Q, dO, Qt, dOt are 4 FP8 tensors per query head -> 4 * total_padded * D bytes/head.
+        // Budget 16 MB of L2 for Q/dO/Qt/dOt so concurrent dS8 streaming writes do not evict them.
+        int64_t const bytes_per_head = 4LL * int64_t(args.seqlen_k) * int64_t(args.headdim);
+        int const swizzle = dm_l2_swizzle_pow2(bytes_per_head, args.num_head, 16LL * 1024 * 1024);
         return {
-            args.num_blocks,
-            args.num_head,
+            args.num_blocks * args.num_head,
+            dm_make_l2_swizzle(args.num_blocks, args.num_head, swizzle),
             args.num_batch,
             args.cu_seqlens,
-            args.seqused
+            args.seqused,
+            reinterpret_cast<int2 const*>(args.varlen_batch_idx_ptr)
         };
     }
 
     static dim3
     get_grid_shape(Params const& params, int /*num_sm*/) {
-        // x = global_nb (fastest: CTAs in a wave share Q/dO/Qt/dOt of the same query head in L2).
-        return {uint32_t(params.num_block), uint32_t(params.num_head), 1u};
+        return {uint32_t(params.total_tiles), 1u, 1u};
     }
 
     struct WorkTileInfo {
@@ -305,10 +618,14 @@ public:
     CUTLASS_DEVICE
     WorkTileInfo
     get_initial_work(Params const& params) const {
-        int const global_nb = int(blockIdx.x);
-        int const bidh = int(blockIdx.y);
-        int const pos = global_nb * kBlockN;
-        int const bidb = dm_varlen_locate_seq(params.cu_seqlens, params.num_batch, pos);
+        int r = 0, bidh = 0;
+        dm_decode_l2_swizzle(params.l2, int(blockIdx.x), r, bidh);
+        if (params.tile_map != nullptr) {
+            int2 const tm = params.tile_map[r];
+            return {tm.y, bidh, tm.x};
+        }
+        int const pos = r * kBlockN;
+        int const bidb = (params.num_batch == 1) ? 0 : dm_varlen_locate_seq(params.cu_seqlens, params.num_batch, pos);
         int const local_nb = (pos - params.cu_seqlens[bidb]) / kBlockN;
         int const actual = params.seqused[bidb];
         if (local_nb * kBlockN >= actual) {
