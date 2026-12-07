@@ -573,7 +573,7 @@ void run_flash_bwd_fp11_varlen_d256(Flash_bwd_fp8_params &params, cudaStream_t s
         cu_out_dkv, params.seqused_k,
     };
     int const num_blocks_n = total_padded / kBlockN;
-    int const total_mb = total_padded / kBlockM;
+    int const total_npair = total_padded / (kBlockM * 2);
     int2* nb_map = nullptr;
     int2* mb_map = nullptr;
     if (params.b > 1 && params.varlen_tile_map != nullptr) {
@@ -582,12 +582,12 @@ void run_flash_bwd_fp11_varlen_d256(Flash_bwd_fp8_params &params, cudaStream_t s
             nb_map = reinterpret_cast<int2*>(cur_ptr);
             cur_ptr += num_blocks_n * 2;
         }
-        if (total_mb <= flash::kDMMaxSortTiles) {
+        if (total_npair <= flash::kDMMaxSortTiles) {
             mb_map = reinterpret_cast<int2*>(cur_ptr);
         }
         if (nb_map != nullptr || mb_map != nullptr) {
             flash::dm_build_bwd_tile_maps_kernel<kBlockN, Is_causal><<<2, 256, 0, stream>>>(
-                params.cu_seqlens_k, params.seqused_k, params.b, num_blocks_n, total_mb, nb_map, mb_map);
+                params.cu_seqlens_k, params.seqused_k, params.b, num_blocks_n, total_npair, nb_map, mb_map);
             CHECK_CUDA_KERNEL_LAUNCH();
         }
     }

@@ -501,28 +501,31 @@ struct CollectiveMainloopBwdSm90Fp8R {
         Tensor sdOt = make_tensor(make_smem_ptr(shared_storage.tensors.mainloop.smem_dot.data()), SmemLayoutdOt{});
 
         int bidh_kv = params.qhead_per_khead_divmod.divide(bidh);
-        bool const is_varlen_q = Varlen && params.cu_seqlens_q;
-        bool const is_varlen_k = Varlen && params.cu_seqlens_k;
-        Tensor mQ = params.tma_load_Q.get_tma_tensor(params.shape_Q)(_, _, bidh, !is_varlen_q ? bidb : 0);
-        Tensor mdO = params.tma_load_dO.get_tma_tensor(params.shape_dO)(_, _, bidh, !is_varlen_q ? bidb : 0);
-        Tensor mK = params.tma_load_K.get_tma_tensor(params.shape_K)(_, _, bidh_kv, !is_varlen_k ? bidb : 0);
-        Tensor mV = params.tma_load_V.get_tma_tensor(params.shape_V)(_, _, bidh_kv, !is_varlen_k ? bidb : 0);
+        int const m_off = Varlen ? (seqlen_info.offset_q / kBlockM) : 0;
+        int const n_off = Varlen ? (seqlen_info.offset_k / kBlockN) : 0;
+        int const bidb_q = Varlen ? 0 : bidb;
+        int const bidb_k = Varlen ? 0 : bidb;
+        Tensor mQ = params.tma_load_Q.get_tma_tensor(params.shape_Q)(_, _, bidh, bidb_q);
+        Tensor mdO = params.tma_load_dO.get_tma_tensor(params.shape_dO)(_, _, bidh, bidb_q);
+        Tensor mK = params.tma_load_K.get_tma_tensor(params.shape_K)(_, _, bidh_kv, bidb_k);
+        Tensor mV = params.tma_load_V.get_tma_tensor(params.shape_V)(_, _, bidh_kv, bidb_k);
         auto shape_Qt = make_shape(get<1>(params.shape_Q), get<0>(params.shape_Q), get<2>(params.shape_Q), get<3>(params.shape_Q));
         auto shape_dOt = make_shape(get<1>(params.shape_dO), get<0>(params.shape_dO), get<2>(params.shape_dO), get<3>(params.shape_dO));
-        Tensor mQt = params.tma_load_Qt.get_tma_tensor(shape_Qt)(_, _, bidh, !is_varlen_q ? bidb : 0);
-        Tensor mdOt = params.tma_load_dOt.get_tma_tensor(shape_dOt)(_, _, bidh, !is_varlen_q ? bidb : 0);
-        Tensor mLSE = make_tensor(make_gmem_ptr(params.ptr_LSE_log2), params.shape_LSE, params.stride_LSE_log2)(_, bidh, !is_varlen_q ? bidb : 0);
-        Tensor mdPsum = make_tensor(make_gmem_ptr(params.ptr_dPsum), params.shape_LSE, params.stride_dPsum)(_, bidh, !is_varlen_q ? bidb : 0);
+        Tensor mQt = params.tma_load_Qt.get_tma_tensor(shape_Qt)(_, _, bidh, bidb_q);
+        Tensor mdOt = params.tma_load_dOt.get_tma_tensor(shape_dOt)(_, _, bidh, bidb_q);
+        Tensor mLSE = make_tensor(make_gmem_ptr(params.ptr_LSE_log2), params.shape_LSE, params.stride_LSE_log2)(_, bidh, bidb_q);
+        Tensor mdPsum = make_tensor(make_gmem_ptr(params.ptr_dPsum), params.shape_LSE, params.stride_dPsum)(_, bidh, bidb_q);
 
-        Tensor gQ = local_tile(domain_offset(make_coord(seqlen_info.offset_q, _0{}), mQ), select<0, 2>(TileShape_MNK{}), make_coord(_, _0{}));
-        Tensor gdO = local_tile(domain_offset(make_coord(seqlen_info.offset_q, _0{}), mdO), select<0, 2>(TileShape_MNK{}), make_coord(_, _0{}));
-        Tensor gK = local_tile(domain_offset(make_coord(seqlen_info.offset_k, _0{}), mK), select<1, 2>(TileShape_MNK{}), make_coord(n_block, _0{}));
-        Tensor gV = local_tile(domain_offset(make_coord(seqlen_info.offset_k, _0{}), mV), select<1, 2>(TileShape_MNK{}), make_coord(n_block, _0{}));
-        Tensor gQt = local_tile(domain_offset(make_coord(_0{}, seqlen_info.offset_q), mQt), make_shape(Int<kHeadDim>{}, Int<kBlockM>{}), make_coord(_0{}, _));
-        Tensor gdOt = local_tile(domain_offset(make_coord(_0{}, seqlen_info.offset_q), mdOt), make_shape(Int<kHeadDim>{}, Int<kBlockM>{}), make_coord(_0{}, _));
-        int const lse_offset = Varlen ? seqlen_info.offset_q : seqlen_info.offset_q_padded;
-        Tensor gLSE = local_tile(domain_offset(make_coord(lse_offset), mLSE), select<0>(TileShape_MNK{}), make_coord(_));
-        Tensor gdPsum = local_tile(domain_offset(make_coord(lse_offset), mdPsum), select<0>(TileShape_MNK{}), make_coord(_));
+        Tensor gQ = local_tile(mQ, select<0, 2>(TileShape_MNK{}), make_coord(_, _0{}));
+        Tensor gdO = local_tile(mdO, select<0, 2>(TileShape_MNK{}), make_coord(_, _0{}));
+        Tensor gK = local_tile(mK, select<1, 2>(TileShape_MNK{}), make_coord(n_block + n_off, _0{}));
+        Tensor gV = local_tile(mV, select<1, 2>(TileShape_MNK{}), make_coord(n_block + n_off, _0{}));
+        Tensor gQt = local_tile(mQt, make_shape(Int<kHeadDim>{}, Int<kBlockM>{}), make_coord(_0{}, _));
+        Tensor gdOt = local_tile(mdOt, make_shape(Int<kHeadDim>{}, Int<kBlockM>{}), make_coord(_0{}, _));
+        Tensor gLSE = local_tile(mLSE, select<0>(TileShape_MNK{}), make_coord(_));
+        Tensor gdPsum = local_tile(mdPsum, select<0>(TileShape_MNK{}), make_coord(_));
+        m_block_min += m_off;
+        m_block_max += m_off;
 
         Tensor sK_x = make_tensor(sK.data(), make_layout(sK.layout(), Layout<_1>{}));
         Tensor gK_x = make_tensor(gK.data(), make_layout(gK.layout(), Layout<_1>{}));
@@ -827,16 +830,15 @@ struct CollectiveMainloopBwdSm90Fp8R {
             ? flash::dm_varlen_ds_tiles_prefix<kBlockM, kBlockN, Is_causal>(
                   params.total_padded_sq, int64_t(get<0>(params.shape_Q)))
             : 0;
-        int64_t const fq8_tile_base_seq = Varlen
+        int64_t const fq8_tile_base_seq_n = Varlen
             ? (int64_t(bidh) * fq8_total_tiles_per_head
                + flash::dm_varlen_ds_tiles_prefix<kBlockM, kBlockN, Is_causal>(
-                     params.cu_padded_sq[bidb], int64_t(params.cu_seqlens_q[bidb])))
+                     params.cu_padded_sq[bidb], int64_t(params.cu_seqlens_q[bidb]))
+               + n_block)
             : 0;
         int32_t const fq8_total_tiles_ds8 = Varlen
             ? int32_t(int64_t(get<2>(params.shape_Q)) * fq8_total_tiles_per_head)
             : 0;
-        Tensor tScS_fq8 = thread_mma_SdP.partition_C(cute::make_identity_tensor(select<1, 0>(TileShape_MNK{})));
-        Tensor tScS_rc = make_tensor(tScS_fq8.data(), flash::convert_layout_acc_rowcol</*Transposed=*/SdP_swapAB>(tScS_fq8.layout()));
         auto fq8_qblk = [](int m) { return m >> kQShift; };
         float fq8_q8sc_next = fq8_q8s_base[fq8_qblk(m_block_min)];
         float fq8_do8sc_next = fq8_do8s_base[fq8_qblk(m_block_min)];
@@ -902,7 +904,7 @@ struct CollectiveMainloopBwdSm90Fp8R {
             Tensor sbuf = make_tensor(make_smem_ptr(shared_storage.tensors.mainloop.smem_ds.data() + (w * 2 + (m & 1)) * kDsHalfElems), SmemLayoutDS{});
             if constexpr (Varlen) {
                 int32_t const fq8_tile_idx = int32_t(
-                    fq8_tile_base_seq + flash::dm_varlen_ds_row_offset<kBlockM, kBlockN, Is_causal>(m, fq8_nbn_seq) + n_block);
+                    fq8_tile_base_seq_n + flash::dm_varlen_ds_row_offset<kBlockM, kBlockN, Is_causal>(m, fq8_nbn_seq));
                 Tensor mdS8 = params.tma_store_dS8.get_tma_tensor(
                     make_shape(Int<kBlockM>{}, Int<kBlockN>{}, fq8_total_tiles_ds8));
                 Tensor gdS8 = mdS8(_, _, fq8_tile_idx);
@@ -918,10 +920,11 @@ struct CollectiveMainloopBwdSm90Fp8R {
             cute::tma_store_arrive();
         };
         static_assert(!RemoveInactiveClamp || (!Is_causal && TwoAxis && !Varlen && !Is_local));
-        auto bwd_step = [&](int m_block, auto mask_fn, auto stage_c, auto expbx_c) {
+        auto bwd_step = [&](int m_block, auto mask_fn, auto stage_c, auto expbx_c, auto tail_q_c) {
             constexpr int kSt = decltype(stage_c)::value;   // compile-time Q / Qt stage under UNROLL2 (-1 = runtime)
             // The unmasked loop (m_block >= fq8_mask_m_end) never holds a tile pass 0 masks.
             [[maybe_unused]] constexpr bool kExpbx = decltype(expbx_c)::value;
+            [[maybe_unused]] constexpr bool kTailQ = decltype(tail_q_c)::value;
             Tensor fq8_tmpK = make_fragment_like(tdKrdK);
             float fq8_g_fold = 0.0f;
             // (kBlockN, kBlockM) = the swapAB fragment: rows = keys, columns = query rows.
@@ -1002,8 +1005,10 @@ struct CollectiveMainloopBwdSm90Fp8R {
                     }
                 }
             }
-            if constexpr (Varlen) {
+            if constexpr (Varlen && kTailQ) {
                 if ((m_block + 1) * kBlockM > seqlen_q) {
+                    Tensor tScS_fq8 = thread_mma_SdP.partition_C(cute::make_identity_tensor(select<1, 0>(TileShape_MNK{})));
+                    Tensor tScS_rc = make_tensor(tScS_fq8.data(), flash::convert_layout_acc_rowcol</*Transposed=*/SdP_swapAB>(tScS_fq8.layout()));
                     #pragma unroll
                     for (int mi = 0; mi < size<0>(scores); ++mi) {
                         if (m_block * kBlockM + get<1>(tScS_rc(mi, _0{})) >= seqlen_q) {
@@ -1100,8 +1105,10 @@ struct CollectiveMainloopBwdSm90Fp8R {
                     dS(mi, ni) = scores(mi, ni) * (dS(mi, ni) * fq8_dp_descale_f - dP_sum_cur_f);
                 }
             }
-            if constexpr (Varlen) {
+            if constexpr (Varlen && kTailQ) {
                 if ((m_block + 1) * kBlockM > seqlen_q) {
+                    Tensor tScS_fq8 = thread_mma_SdP.partition_C(cute::make_identity_tensor(select<1, 0>(TileShape_MNK{})));
+                    Tensor tScS_rc = make_tensor(tScS_fq8.data(), flash::convert_layout_acc_rowcol</*Transposed=*/SdP_swapAB>(tScS_fq8.layout()));
                     #pragma unroll
                     for (int mi = 0; mi < size<0>(dS); ++mi) {
                         if (m_block * kBlockM + get<1>(tScS_rc(mi, _0{})) >= seqlen_q) {
@@ -1145,8 +1152,8 @@ struct CollectiveMainloopBwdSm90Fp8R {
             float const fq8_psi_inv = fq8_tile_zero ? 0.0f : 1.0f / fq8_psi;
             if (thread_idx == 0) {
                 if constexpr (Varlen) {
-                    int64_t const fq8_tile_idx = fq8_tile_base_seq
-                        + flash::dm_varlen_ds_row_offset<kBlockM, kBlockN, Is_causal>(m_block, fq8_nbn_seq) + n_block;
+                    int64_t const fq8_tile_idx = fq8_tile_base_seq_n
+                        + flash::dm_varlen_ds_row_offset<kBlockM, kBlockN, Is_causal>(m_block, fq8_nbn_seq);
                     params.ptr_psi[fq8_tile_idx] = fq8_tile_zero ? 0.0f : fq8_psi;
                 } else {
                     params.ptr_psi[(int64_t(fq8_bh) * params.nbm + (m_block - m_band_begin)) * params.nbn + scratch_key] = fq8_tile_zero ? 0.0f : fq8_psi;
@@ -1240,15 +1247,26 @@ struct CollectiveMainloopBwdSm90Fp8R {
         constexpr int kbm_ = kBlockM, kbn_ = kBlockN;
         int const fq8_mask_m_end = ((n_block + 1) * kbn_ > seqlen_k) ? INT32_MAX
                                    : ((n_block + 1) * kbn_ - (seqlen_k - seqlen_q) + kbm_ - 1) / kbm_;
+        // Interior m-blocks (< seqlen_q / kBlockM) never cross seqlen_q; peel only the single partial tail tile
+        // so PTXAS does not if-convert the Varlen tail-row zeroing into 64 FSELs/tile in the hot loop.
+        int const m_block_full_q_end = Varlen ? (seqlen_q / kbm_) : m_block_max;
         CUTLASS_PRAGMA_NO_UNROLL
-        for (; m_block < m_block_max && m_block < fq8_mask_m_end; ++m_block) {
+        for (; m_block < m_block_full_q_end && m_block < fq8_mask_m_end; ++m_block) {
             // Complete noncausal rectangles leave the original mask and exponent clamp inactive.
             // Keep the false exponent-region tag for its original FLT_MIN score-scale floor.
-            if constexpr (RemoveInactiveClamp) { bwd_step(m_block, no_mask_fn, Int<-1>{}, cute::false_type{}); }
-            else { bwd_step(m_block, mask_fn, Int<-1>{}, cute::false_type{}); }
+            if constexpr (RemoveInactiveClamp) { bwd_step(m_block, no_mask_fn, Int<-1>{}, cute::false_type{}, cute::false_type{}); }
+            else { bwd_step(m_block, mask_fn, Int<-1>{}, cute::false_type{}, cute::false_type{}); }
         }
         CUTLASS_PRAGMA_NO_UNROLL
-        for (; m_block < m_block_max; ++m_block) { bwd_step(m_block, no_mask_fn, Int<-1>{}, cute::true_type{}); }
+        for (; m_block < m_block_full_q_end; ++m_block) {
+            bwd_step(m_block, no_mask_fn, Int<-1>{}, cute::true_type{}, cute::false_type{});
+        }
+        if constexpr (Varlen) {
+            if (m_block < m_block_max) {
+                bwd_step(m_block, mask_fn, Int<-1>{}, cute::false_type{}, cute::true_type{});
+                ++m_block;
+            }
+        }
 
         // The last tile's deferred dS' store, after every thread has fenced its stmatrix.
         cutlass::arch::NamedBarrier::sync(NumMmaThreads, static_cast<uint32_t>(BwdNamedBarriers::dQEmptyWG3) /*id 4*/);

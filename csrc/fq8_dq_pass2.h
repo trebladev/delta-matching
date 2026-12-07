@@ -577,28 +577,23 @@ struct P2VarlenParams {
     int2 const* tile_map;
 };
 
-struct SharedStorageVarlen {
-    cute::array_aligned<Element, cute::cosize_v<SmemLayoutA>, 1024> smem_a;
-    cute::array_aligned<Element, cute::cosize_v<SmemLayoutB>, 1024> smem_b;
-    cute::array_aligned<float, kBM * kDqPitch, 1024> smem_dq;
-    alignas(16) cutlass::arch::ClusterTransactionBarrier full_bar[kStages];
-};
-
 template <bool Is_causal>
-__global__ void __launch_bounds__(128, 1)
+__global__ void __launch_bounds__(kThreads, 1)
 fq8_dq_pass2_varlen_kernel(CUTE_GRID_CONSTANT P2VarlenParams const params) {
     extern __shared__ char smem_raw[];
-    auto& shared = *reinterpret_cast<SharedStorageVarlen*>(smem_raw);
+    auto& shared = *reinterpret_cast<SharedStorage*>(smem_raw);
     int r = 0, h_idx = 0;
     flash::dm_decode_l2_swizzle(params.l2, int(blockIdx.x), r, h_idx);
-    int const tid = threadIdx.x;
+    int const wg = __shfl_sync(0xffffffff, int(threadIdx.x) / 128, 0);
+    int const tid = int(threadIdx.x) % 128;
+    int const ctid = int(threadIdx.x);
 
-    int seq_idx, mb;
+    int seq_idx, mb0;
     int offset_seq, padded_len, actual_len;
     if (params.tile_map != nullptr) {
         int2 const tm = params.tile_map[r];
         seq_idx = tm.x;
-        mb = tm.y;
+        mb0 = tm.y;
         offset_seq = params.cu_seqlens_padded[seq_idx];
         padded_len = params.cu_seqlens_padded[seq_idx + 1] - offset_seq;
         actual_len = params.seqlens_actual[seq_idx];
@@ -607,31 +602,31 @@ fq8_dq_pass2_varlen_kernel(CUTE_GRID_CONSTANT P2VarlenParams const params) {
         offset_seq = 0;
         padded_len = params.cu_seqlens_padded[1];
         actual_len = params.seqlens_actual[0];
-        int const nbm_seq = padded_len / kBM;
-        mb = Is_causal ? (nbm_seq - 1 - r) : r;
+        int const npair_seq = padded_len / (kBM * kWG);
+        mb0 = (Is_causal ? (npair_seq - 1 - r) : r) * kWG;
     } else {
-        seq_idx = flash::dm_varlen_locate_seq(params.cu_seqlens_padded, params.num_seqs, r * kBM);
+        seq_idx = flash::dm_varlen_locate_seq(params.cu_seqlens_padded, params.num_seqs, r * (kBM * kWG));
         offset_seq = params.cu_seqlens_padded[seq_idx];
         padded_len = params.cu_seqlens_padded[seq_idx + 1] - offset_seq;
         actual_len = params.seqlens_actual[seq_idx];
-        int const nbm_seq = padded_len / kBM;
-        int const local_fwd = r - offset_seq / kBM;
-        mb = Is_causal ? (nbm_seq - 1 - local_fwd) : local_fwd;
+        int const npair_seq = padded_len / (kBM * kWG);
+        int const local_fwd = r - offset_seq / (kBM * kWG);
+        mb0 = (Is_causal ? (npair_seq - 1 - local_fwd) : local_fwd) * kWG;
     }
     bool const unpadded_out = (params.cu_seqlens_out != nullptr);
     int const out_offset = unpadded_out ? params.cu_seqlens_out[seq_idx] : offset_seq;
 
-    auto* dq_base = reinterpret_cast<cutlass::bfloat16_t*>(params.dq_ptr)
-        + int64_t(h_idx) * params.dq_head_stride
-        + int64_t(out_offset + mb * kBM) * params.dq_row_stride;
-
-    if (mb * kBM >= actual_len) {
-        if (!unpadded_out) {
-            // Entirely padded m-block: ensure strict zeros and exit without touching TMA/workspace.
-            for (int idx = tid; idx < (kBM * kBD) / 2; idx += 128) {
-                int const m = idx / (kBD / 2);
-                int const d = (idx % (kBD / 2)) * 2;
-                *reinterpret_cast<uint32_t*>(dq_base + int64_t(m) * params.dq_row_stride + d) = 0u;
+    if (mb0 * kBM >= actual_len) {
+        if (!unpadded_out && wg < kWG) {
+            auto* dq_base = reinterpret_cast<cutlass::bfloat16_t*>(params.dq_ptr)
+                + int64_t(h_idx) * params.dq_head_stride
+                + int64_t(out_offset + (mb0 + wg) * kBM) * params.dq_row_stride;
+            uint4 const z4 = make_uint4(0u, 0u, 0u, 0u);
+            #pragma unroll
+            for (int it = 0; it < kBM / 4; ++it) {
+                int const row = it * 4 + tid / 32;
+                int const c = tid % 32;
+                *reinterpret_cast<uint4*>(dq_base + int64_t(row) * params.dq_row_stride + c * 8) = z4;
             }
         }
         return;
@@ -639,20 +634,22 @@ fq8_dq_pass2_varlen_kernel(CUTE_GRID_CONSTANT P2VarlenParams const params) {
 
     int const nbn_seq = padded_len / kBK;
     int const nbn_actual = (actual_len + kBK - 1) / kBK;
-    int const nb_end = Is_causal ? min(mb + 1, nbn_actual) : nbn_actual;
-    int64_t const tile_row_base = int64_t(h_idx) * params.total_tiles_per_head
-        + flash::dm_varlen_ds_tiles_prefix<kBM, kBK, Is_causal>(params.cu_padded_sq[seq_idx], int64_t(offset_seq))
-        + flash::dm_varlen_ds_row_offset<kBM, kBK, Is_causal>(mb, nbn_seq);
+    int const nb_end0 = Is_causal ? min(mb0 + 1, nbn_actual) : nbn_actual;
+    bool const wg1_valid = (mb0 + 1) * kBM < actual_len;
+    int const nb_end1 = wg1_valid ? (Is_causal ? min(mb0 + 2, nbn_actual) : nbn_actual) : 0;
+    int const nb_cta = nb_end1 > nb_end0 ? nb_end1 : nb_end0;
+
+    int64_t const tile_seq_base = int64_t(h_idx) * params.total_tiles_per_head
+        + flash::dm_varlen_ds_tiles_prefix<kBM, kBK, Is_causal>(params.cu_padded_sq[seq_idx], int64_t(offset_seq));
     int const k_tile_base = offset_seq / kBK;
 
-    if (tid == 0) {
+    if (ctid == 0) {
         #pragma unroll
-        for (int s = 0; s < kStages; ++s) { shared.full_bar[s].init(1); }
+        for (int s = 0; s < kStages; ++s) { shared.full_bar[s].init(1); shared.empty_bar[s].init(kWG); }
     }
     cutlass::arch::fence_barrier_init();
     __syncthreads();
 
-    Tensor sA = make_tensor(make_smem_ptr(shared.smem_a.data()), SmemLayoutA{});
     Tensor sB = make_tensor(make_smem_ptr(shared.smem_b.data()), SmemLayoutB{});
     Tensor mA = params.tma_a.get_tma_tensor(params.shape_a);
     Tensor mB = params.tma_b.get_tma_tensor(params.shape_b);
@@ -661,48 +658,107 @@ fq8_dq_pass2_varlen_kernel(CUTE_GRID_CONSTANT P2VarlenParams const params) {
     auto blkA = params.tma_a.get_slice(_0{});
     auto blkB = params.tma_b.get_slice(_0{});
     Tensor tAgA = group_modes<0, 3>(blkA.partition_S(mA));
-    Tensor tAsA = group_modes<0, 3>(blkA.partition_D(sA));
     Tensor tBgB = group_modes<0, 3>(blkB.partition_S(gB));
     Tensor tBsB = group_modes<0, 3>(blkB.partition_D(sB));
 
-    TiledMmaP2 tiled_mma;
-    auto wg_mma = tiled_mma.get_thread_slice(tid);
-    Tensor tCrA = wg_mma.partition_fragment_A(sA);
-    Tensor tCrB = wg_mma.partition_fragment_B(sB);
-    Tensor acc = partition_fragment_C(tiled_mma, select<0, 1>(TileShapeMNK{}));
-    clear(acc);
-
-    Tensor cC = cute::make_identity_tensor(make_shape(Int<kBM>{}, Int<kBD>{}));
-    Tensor tCcC = wg_mma.partition_C(cC);
-    float* const smem_dq = shared.smem_dq.data();
-
-    #pragma unroll
-    for (int i = 0; i < size(acc); i += 2) {
-        int const m = get<0>(tCcC(i));
-        int const d = get<1>(tCcC(i));
-        *reinterpret_cast<float2*>(&smem_dq[m * kDqPitch + d]) = make_float2(0.0f, 0.0f);
+    // P2D producer warp (wg == kWG): loads shared K^T tile + dS' tiles for active warpgroups.
+    if (wg == kWG) {
+        if (cute::elect_one_sync()) {
+            int64_t const row_base0 = tile_seq_base
+                + flash::dm_varlen_ds_row_offset<kBM, kBK, Is_causal>(mb0, nbn_seq);
+            int64_t const row_base1 = tile_seq_base
+                + flash::dm_varlen_ds_row_offset<kBM, kBK, Is_causal>(mb0 + 1, nbn_seq);
+            Tensor sA0 = make_tensor(make_smem_ptr(shared.smem_a.data()), SmemLayoutA{});
+            Tensor sA1 = make_tensor(make_smem_ptr(shared.smem_a.data() + cute::cosize_v<SmemLayoutA>), SmemLayoutA{});
+            Tensor tAsA0 = group_modes<0, 3>(blkA.partition_D(sA0));
+            Tensor tAsA1 = group_modes<0, 3>(blkA.partition_D(sA1));
+            #pragma unroll 1
+            for (int nb = 0; nb < nb_cta; ++nb) {
+                int const s = nb % kStages;
+                if (nb >= kStages) { shared.empty_bar[s].wait(((nb / kStages) - 1) & 1); }
+                bool const load0 = nb < nb_end0;
+                bool const load1 = nb < nb_end1;
+                uint32_t const tx = kTxBytesB + (uint32_t(load0) + uint32_t(load1)) * kTxBytesA;
+                shared.full_bar[s].arrive_and_expect_tx(tx);
+                auto& bar = reinterpret_cast<uint64_t&>(shared.full_bar[s]);
+                if (load0) {
+                    copy(params.tma_a.with(bar, 0 /*mcast*/), tAgA(_, int32_t(row_base0 + nb)), tAsA0(_, s));
+                }
+                if (load1) {
+                    copy(params.tma_a.with(bar, 0 /*mcast*/), tAgA(_, int32_t(row_base1 + nb)), tAsA1(_, s));
+                }
+                copy(params.tma_b.with(bar, 0 /*mcast*/), tBgB(_, k_tile_base + nb), tBsB(_, s));
+            }
+        }
+        return;
     }
 
-    auto issue = [&](int tile) {
-        if (tid == 0) {
-            int const s = tile % kStages;
-            shared.full_bar[s].arrive_and_expect_tx(kTxBytesA + kTxBytesB);
-            auto& bar = reinterpret_cast<uint64_t&>(shared.full_bar[s]);
-            copy(params.tma_a.with(bar, 0 /*mcast*/), tAgA(_, int32_t(tile_row_base + tile)), tAsA(_, s));
-            copy(params.tma_b.with(bar, 0 /*mcast*/), tBgB(_, k_tile_base + tile), tBsB(_, s));
+    // Math warpgroups (wg in {0, 1}): P2B-OVL column-half overlap + P2B-EPI coalesced 16-B stores.
+    int const mb = mb0 + wg;
+    bool const wg_valid = (wg == 0) ? true : wg1_valid;
+    int const nb_end = (wg == 0) ? nb_end0 : nb_end1;
+    int64_t const tile_row_base = tile_seq_base
+        + flash::dm_varlen_ds_row_offset<kBM, kBK, Is_causal>(mb, nbn_seq);
+
+    Tensor sA = make_tensor(make_smem_ptr(shared.smem_a.data() + wg * cute::cosize_v<SmemLayoutA>), SmemLayoutA{});
+    TiledMmaH tiled_mma;
+    auto wg_mma = tiled_mma.get_thread_slice(tid);
+    Tensor tCrA = wg_mma.partition_fragment_A(sA);
+    Tensor tCrB0 = wg_mma.partition_fragment_B(flat_divide(sB, Shape<Int<kBDH>, Int<kBK>>{})(_, _, _0{}, _0{}, _));
+    Tensor tCrB1 = wg_mma.partition_fragment_B(flat_divide(sB, Shape<Int<kBDH>, Int<kBK>>{})(_, _, _1{}, _0{}, _));
+    Tensor acc0 = partition_fragment_C(tiled_mma, select<0, 1>(TileShapeH{}));
+    Tensor acc1 = partition_fragment_C(tiled_mma, select<0, 1>(TileShapeH{}));
+    clear(acc0);
+    clear(acc1);
+
+    Tensor cC = cute::make_identity_tensor(make_shape(Int<kBM>{}, Int<kBDH>{}));
+    Tensor tCcC = wg_mma.partition_C(cC);
+    float* const smem_dq = shared.smem_dq.data() + wg * (kBM * kDqPitch);
+    constexpr int kAH = decltype(size(acc0))::value;
+
+    #pragma unroll
+    for (int h = 0; h < kNH; ++h) {
+        #pragma unroll
+        for (int i = 0; i < kAH; i += 2) {
+            int const m = get<0>(tCcC(i));
+            int const d = get<1>(tCcC(i)) + h * kBDH;
+            *reinterpret_cast<float2*>(&smem_dq[m * kDqPitch + d]) = make_float2(0.0f, 0.0f);
+        }
+    }
+
+    auto promote_h = [&](auto const& a, int coff, float scale) {
+        #pragma unroll
+        for (int i = 0; i < kAH; i += 2) {
+            int const m = get<0>(tCcC(i));
+            int const d = get<1>(tCcC(i)) + coff;
+            float2* const slot = reinterpret_cast<float2*>(&smem_dq[m * kDqPitch + d]);
+            float2 v2 = *slot;
+            v2.x = fmaf(a(i), scale, v2.x);
+            v2.y = fmaf(a(i + 1), scale, v2.y);
+            *slot = v2;
         }
     };
-    #pragma unroll 1
-    for (int t = 0; t < (kStages < nb_end ? kStages : nb_end); ++t) { issue(t); }
+    auto issue_h = [&](auto& a, auto const& tB, int st, bool zero) {
+        warpgroup_fence_operand(a);
+        warpgroup_arrive();
+        tiled_mma.accumulate_ = zero ? GMMA::ScaleOut::Zero : GMMA::ScaleOut::One;
+        #pragma unroll
+        for (int kb = 0; kb < size<2>(tCrA); ++kb) {
+            cute::gemm(tiled_mma, tCrA(_, _, kb, st), tB(_, _, kb, st), a);
+            tiled_mma.accumulate_ = GMMA::ScaleOut::One;
+        }
+        warpgroup_commit_batch();
+    };
 
     float const* psi_row = params.ptr_psi + tile_row_base;
     float psi_w = 0.0f;
     float psi_max = 0.0f;
+    float psi_prom = 0.0f;
     float psi_pf = nb_end > 0 ? psi_row[0] : 0.0f;
     #pragma unroll 1
-    for (int nb = 0; nb < nb_end; ++nb) {
+    for (int nb = 0; nb < nb_cta; ++nb) {
         int const s = nb % kStages;
-        float const psi_cur = psi_pf;
+        float const psi_cur = nb < nb_end ? psi_pf : 0.0f;
         if (nb + 1 < nb_end) { psi_pf = psi_row[nb + 1]; }
         shared.full_bar[s].wait((nb / kStages) & 1);
         if (psi_cur != 0.0f && !(psi_cur < psi_max * 1e-8f)) {
@@ -710,49 +766,92 @@ fq8_dq_pass2_varlen_kernel(CUTE_GRID_CONSTANT P2VarlenParams const params) {
                 float ratio = psi_w / psi_cur;
                 ratio = fminf(fmaxf(ratio, 1e-8f), 1e8f);
                 #pragma unroll
-                for (int i = 0; i < size(acc); ++i) { acc(i) *= ratio; }
-                flash::gemm</*zero_init=*/false, /*wg_wait=*/0>(
-                    tiled_mma, tCrA(_, _, _, s), tCrB(_, _, _, s), acc);
+                for (int i = 0; i < kAH; ++i) { acc0(i) *= ratio; }
+                issue_h(acc0, tCrB0, s, false);
+                warpgroup_wait<1>();
+                warpgroup_fence_operand(acc1);
+                #pragma unroll
+                for (int i = 0; i < kAH; ++i) { acc1(i) *= ratio; }
+                issue_h(acc1, tCrB1, s, false);
             } else {
-                flash::gemm</*zero_init=*/true, /*wg_wait=*/0>(
-                    tiled_mma, tCrA(_, _, _, s), tCrB(_, _, _, s), acc);
+                bool const pend = psi_prom != 0.0f;
+                if (pend) { promote_h(acc0, 0, psi_prom); }
+                issue_h(acc0, tCrB0, s, true);
+                warpgroup_wait<1>();
+                warpgroup_fence_operand(acc1);
+                if (pend) { promote_h(acc1, kBDH, psi_prom); }
+                issue_h(acc1, tCrB1, s, true);
+                psi_prom = 0.0f;
             }
             psi_w = psi_cur;
             psi_max = fmaxf(psi_max, psi_cur);
         }
-        __syncthreads();
-        int const nxt = nb + kStages;
-        if (nxt < nb_end) { issue(nxt); }
-        if ((nb & (kPromoteTiles - 1)) == kPromoteTiles - 1 || nb == nb_end - 1) {
-            if (psi_w != 0.0f) {
-                #pragma unroll
-                for (int i = 0; i < size(acc); i += 2) {
-                    int const m = get<0>(tCcC(i));
-                    int const d = get<1>(tCcC(i));
-                    float2* const slot = reinterpret_cast<float2*>(&smem_dq[m * kDqPitch + d]);
-                    float2 v2 = *slot;
-                    v2.x = fmaf(acc(i), psi_w, v2.x);
-                    v2.y = fmaf(acc(i + 1), psi_w, v2.y);
-                    *slot = v2;
-                }
-                psi_w = 0.0f;
+        warpgroup_wait<0>();
+        warpgroup_fence_operand(acc0);
+        warpgroup_fence_operand(acc1);
+        cutlass::arch::NamedBarrier::sync(128, 1 + wg);
+        if (tid == 0) { shared.empty_bar[s].arrive(); }
+        if (nb < nb_end && ((nb & (kPromoteTiles - 1)) == kPromoteTiles - 1 || nb == nb_end - 1)) {
+            if (psi_w != 0.0f) { psi_prom = psi_w; psi_w = 0.0f; }
+        }
+    }
+    if (psi_prom != 0.0f) { promote_h(acc0, 0, psi_prom); promote_h(acc1, kBDH, psi_prom); }
+
+    auto* dq_base = reinterpret_cast<cutlass::bfloat16_t*>(params.dq_ptr)
+        + int64_t(h_idx) * params.dq_head_stride
+        + int64_t(out_offset + mb * kBM) * params.dq_row_stride;
+
+    if (!wg_valid) {
+        if (!unpadded_out) {
+            uint4 const z4 = make_uint4(0u, 0u, 0u, 0u);
+            #pragma unroll
+            for (int it = 0; it < kBM / 4; ++it) {
+                int const row = it * 4 + tid / 32;
+                int const c = tid % 32;
+                *reinterpret_cast<uint4*>(dq_base + int64_t(row) * params.dq_row_stride + c * 8) = z4;
             }
         }
+        return;
     }
 
     float const fin = params.final_scale;
+    uint32_t pk[kNH * kAH / 2];
     #pragma unroll
-    for (int i = 0; i < size(acc); i += 2) {
-        int const m = get<0>(tCcC(i));
-        int const d = get<1>(tCcC(i));
-        if (mb * kBM + m < actual_len) {
+    for (int h = 0; h < kNH; ++h) {
+        #pragma unroll
+        for (int i = 0; i < kAH; i += 2) {
+            int const m = get<0>(tCcC(i));
+            int const d = get<1>(tCcC(i)) + h * kBDH;
             float2 const v2 = *reinterpret_cast<float2 const*>(&smem_dq[m * kDqPitch + d]);
             cutlass::bfloat16_t lo(v2.x * fin), hi(v2.y * fin);
-            uint32_t const pack = (uint32_t(reinterpret_cast<uint16_t const&>(hi)) << 16)
-                                | uint32_t(reinterpret_cast<uint16_t const&>(lo));
-            *reinterpret_cast<uint32_t*>(dq_base + int64_t(m) * params.dq_row_stride + d) = pack;
+            pk[h * (kAH / 2) + i / 2] = (uint32_t(reinterpret_cast<uint16_t const&>(hi)) << 16)
+                                      | uint32_t(reinterpret_cast<uint16_t const&>(lo));
+        }
+    }
+    constexpr int kStPitchW = kBD / 2 + 4;
+    static_assert(kBM * kStPitchW <= kBM * kDqPitch, "pass 2: bf16 staging tile must fit the smem_dq region");
+    uint32_t* const st = reinterpret_cast<uint32_t*>(smem_dq);
+    cutlass::arch::NamedBarrier::sync(128, 1 + wg);
+    #pragma unroll
+    for (int h = 0; h < kNH; ++h) {
+        #pragma unroll
+        for (int i = 0; i < kAH; i += 2) {
+            int const m = get<0>(tCcC(i));
+            int const d = get<1>(tCcC(i)) + h * kBDH;
+            st[m * kStPitchW + d / 2] = pk[h * (kAH / 2) + i / 2];
+        }
+    }
+    cutlass::arch::NamedBarrier::sync(128, 1 + wg);
+    uint4 const z4 = make_uint4(0u, 0u, 0u, 0u);
+    #pragma unroll
+    for (int it = 0; it < kBM / 4; ++it) {
+        int const row = it * 4 + tid / 32;
+        int const c = tid % 32;   // 16-B chunk of the 512-B row
+        if (mb * kBM + row < actual_len) {
+            uint4 const v = *reinterpret_cast<uint4 const*>(st + row * kStPitchW + c * 4);
+            *reinterpret_cast<uint4*>(dq_base + int64_t(row) * params.dq_row_stride + c * 8) = v;
         } else if (!unpadded_out) {
-            *reinterpret_cast<uint32_t*>(dq_base + int64_t(m) * params.dq_row_stride + d) = 0u;
+            *reinterpret_cast<uint4*>(dq_base + int64_t(row) * params.dq_row_stride + c * 8) = z4;
         }
     }
 }
@@ -817,7 +916,7 @@ void run_fq8_dq_pass2_fp11_varlen(Flash_bwd_fp8_params &params, cudaStream_t str
     using namespace fq8p2;
     int const total_padded = params.total_q;
     if (total_padded <= 0 || params.b <= 0 || params.total_padded_sq <= 0) { return; }
-    int const total_mb = total_padded / kBM;
+    int const total_npair = total_padded / (kBM * kWG);
     int64_t const total_tiles_per_head = flash::dm_varlen_ds_tiles_prefix<kBM, kBK, Is_causal>(
         params.total_padded_sq, int64_t(total_padded));
     int32_t const total_tiles = int32_t(int64_t(params.h) * total_tiles_per_head);
@@ -837,15 +936,15 @@ void run_fq8_dq_pass2_fp11_varlen(Flash_bwd_fp8_params &params, cudaStream_t str
                       params.dq_ptr, params.dq_row_stride, params.dq_head_stride,
                       params.scale_softmax / 256.0f, params.h, params.h_k, params.b,
                       params.cu_seqlens_q, params.seqused_q, params.cu_seqlens_out,
-                      params.cu_padded_sq, total_tiles_per_head, total_mb,
-                      flash::dm_make_l2_swizzle(total_mb, params.h, swizzle), mb_map};
+                      params.cu_padded_sq, total_tiles_per_head, total_npair,
+                      flash::dm_make_l2_swizzle(total_npair, params.h, swizzle), mb_map};
     auto* kernel = &fq8p2::fq8_dq_pass2_varlen_kernel<Is_causal>;
-    constexpr int kSmem = int(sizeof(SharedStorageVarlen));
+    constexpr int kSmem = int(sizeof(SharedStorage));
     if (kSmem >= 48 * 1024) {
         CHECK_CUDA(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem));
     }
-    int64_t const grid_x = int64_t(total_mb) * params.h;
+    int64_t const grid_x = int64_t(total_npair) * params.h;
     dim3 grid(static_cast<unsigned>(grid_x), 1, 1);
-    kernel<<<grid, 128, kSmem, stream>>>(p2);
+    kernel<<<grid, kThreads, kSmem, stream>>>(p2);
     CHECK_CUDA_KERNEL_LAUNCH();
 }

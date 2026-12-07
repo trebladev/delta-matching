@@ -1048,29 +1048,32 @@ struct CollectiveMainloopBwdSm90Fp8V10 {
 
         int bidh_kv = params.qhead_per_khead_divmod.divide(bidh);
 
-        bool const is_varlen_q = Varlen && params.cu_seqlens_q;
-        bool const is_varlen_k = Varlen && params.cu_seqlens_k;
-        Tensor mQ = params.tma_load_Q.get_tma_tensor(params.shape_Q)(_, _, bidh, !is_varlen_q ? bidb : 0);
-        Tensor mdO = params.tma_load_dO.get_tma_tensor(params.shape_dO)(_, _, bidh, !is_varlen_q ? bidb : 0);
-        Tensor mK = params.tma_load_K.get_tma_tensor(params.shape_K)(_, _, bidh_kv, !is_varlen_k ? bidb : 0);
-        Tensor mV = params.tma_load_V.get_tma_tensor(params.shape_V)(_, _, bidh_kv, !is_varlen_k ? bidb : 0);
+        int const m_off = Varlen ? (seqlen_info.offset_q / kBlockM) : 0;
+        int const n_off = Varlen ? (seqlen_info.offset_k / kBlockN) : 0;
+        int const bidb_q = Varlen ? 0 : bidb;
+        int const bidb_k = Varlen ? 0 : bidb;
+        Tensor mQ = params.tma_load_Q.get_tma_tensor(params.shape_Q)(_, _, bidh, bidb_q);
+        Tensor mdO = params.tma_load_dO.get_tma_tensor(params.shape_dO)(_, _, bidh, bidb_q);
+        Tensor mK = params.tma_load_K.get_tma_tensor(params.shape_K)(_, _, bidh_kv, bidb_k);
+        Tensor mV = params.tma_load_V.get_tma_tensor(params.shape_V)(_, _, bidh_kv, bidb_k);
         // The twins are [d, seq, head, batch] (seq contiguous), (d, seq) = shape_Q's modes swapped.
         auto shape_Qt = make_shape(get<1>(params.shape_Q), get<0>(params.shape_Q), get<2>(params.shape_Q), get<3>(params.shape_Q));
         auto shape_dOt = make_shape(get<1>(params.shape_dO), get<0>(params.shape_dO), get<2>(params.shape_dO), get<3>(params.shape_dO));
-        Tensor mQt = params.tma_load_Qt.get_tma_tensor(shape_Qt)(_, _, bidh, !is_varlen_q ? bidb : 0);
-        Tensor mdOt = params.tma_load_dOt.get_tma_tensor(shape_dOt)(_, _, bidh, !is_varlen_q ? bidb : 0);
-        Tensor mLSE = make_tensor(make_gmem_ptr(params.ptr_LSE_log2), params.shape_LSE, params.stride_LSE_log2)(_, bidh, !is_varlen_q ? bidb : 0);
-        Tensor mdPsum = make_tensor(make_gmem_ptr(params.ptr_dPsum), params.shape_LSE, params.stride_dPsum)(_, bidh, !is_varlen_q ? bidb : 0);
+        Tensor mQt = params.tma_load_Qt.get_tma_tensor(shape_Qt)(_, _, bidh, bidb_q);
+        Tensor mdOt = params.tma_load_dOt.get_tma_tensor(shape_dOt)(_, _, bidh, bidb_q);
+        Tensor mLSE = make_tensor(make_gmem_ptr(params.ptr_LSE_log2), params.shape_LSE, params.stride_LSE_log2)(_, bidh, bidb_q);
+        Tensor mdPsum = make_tensor(make_gmem_ptr(params.ptr_dPsum), params.shape_LSE, params.stride_dPsum)(_, bidh, bidb_q);
 
-        Tensor gQ = local_tile(domain_offset(make_coord(seqlen_info.offset_q, _0{}), mQ), select<0, 2>(TileShape_MNK{}), make_coord(_, _0{}));  // (M, K, _)
-        Tensor gdO = local_tile(domain_offset(make_coord(seqlen_info.offset_q, _0{}), mdO), select<0, 2>(TileShape_MNK{}), make_coord(_, _0{}));  // (M, K, _)
-        Tensor gK = local_tile(domain_offset(make_coord(seqlen_info.offset_k, _0{}), mK), select<1, 2>(TileShape_MNK{}), make_coord(n_block, _0{}));  // (N, K)
-        Tensor gV = local_tile(domain_offset(make_coord(seqlen_info.offset_k, _0{}), mV), select<1, 2>(TileShape_MNK{}), make_coord(n_block, _0{}));  // (N, K)
-        Tensor gQt = local_tile(domain_offset(make_coord(_0{}, seqlen_info.offset_q), mQt), make_shape(Int<kHeadDim>{}, Int<kBlockM>{}), make_coord(_0{}, _));    // (D, M, _)
-        Tensor gdOt = local_tile(domain_offset(make_coord(_0{}, seqlen_info.offset_q), mdOt), make_shape(Int<kHeadDim>{}, Int<kBlockM>{}), make_coord(_0{}, _));  // (D, M, _)
-        int const lse_offset = Varlen ? seqlen_info.offset_q : seqlen_info.offset_q_padded;
-        Tensor gLSE = local_tile(domain_offset(make_coord(lse_offset), mLSE), select<0>(TileShape_MNK{}), make_coord(_));  // (M, _)
-        Tensor gdPsum = local_tile(domain_offset(make_coord(lse_offset), mdPsum), select<0>(TileShape_MNK{}), make_coord(_));  // (M, _)
+        Tensor gQ = local_tile(mQ, select<0, 2>(TileShape_MNK{}), make_coord(_, _0{}));  // (M, K, _)
+        Tensor gdO = local_tile(mdO, select<0, 2>(TileShape_MNK{}), make_coord(_, _0{}));  // (M, K, _)
+        Tensor gK = local_tile(mK, select<1, 2>(TileShape_MNK{}), make_coord(n_block + n_off, _0{}));  // (N, K)
+        Tensor gV = local_tile(mV, select<1, 2>(TileShape_MNK{}), make_coord(n_block + n_off, _0{}));  // (N, K)
+        Tensor gQt = local_tile(mQt, make_shape(Int<kHeadDim>{}, Int<kBlockM>{}), make_coord(_0{}, _));    // (D, M, _)
+        Tensor gdOt = local_tile(mdOt, make_shape(Int<kHeadDim>{}, Int<kBlockM>{}), make_coord(_0{}, _));  // (D, M, _)
+        Tensor gLSE = local_tile(mLSE, select<0>(TileShape_MNK{}), make_coord(_));  // (M, _)
+        Tensor gdPsum = local_tile(mdPsum, select<0>(TileShape_MNK{}), make_coord(_));  // (M, _)
+        m_block_min += m_off;
+        m_block_max += m_off;
 
         Tensor sK_x = make_tensor(sK.data(), make_layout(sK.layout(), Layout<_1>{}));
         Tensor gK_x = make_tensor(gK.data(), make_layout(gK.layout(), Layout<_1>{}));
@@ -1886,7 +1889,8 @@ struct CollectiveMainloopBwdSm90Fp8V10 {
         // f-chain basis is do8sc-only (data-bounded ratios ~ O(1)): left as v10.
         auto fq8_clamp_ratio = [](float r) { return fminf(fmaxf(r, 1e-8f), 1e8f); };
 
-        auto bwd_step = [&](int m_block, auto mask_fn) {
+        auto bwd_step = [&](int m_block, auto mask_fn, auto tail_q_c) {
+            [[maybe_unused]] constexpr bool kTailQ = decltype(tail_q_c)::value;
             // ## FP11-M4: the plan-A dK temp (written by this tile's
             // zero_init dK gemm, folded at the loop tail) and its per-tile
             // fold basis (0.0f on sentinel tiles: exact no-op fold).
@@ -1971,7 +1975,7 @@ struct CollectiveMainloopBwdSm90Fp8V10 {
             mask_fn(tSrS, m_block);
             #pragma unroll
             for (int i = 0; i < size(scores); ++i) { scores(i) = exp2f(scores(i)); }
-            if constexpr (Varlen) {
+            if constexpr (Varlen && kTailQ) {
                 if ((m_block + 1) * kBlockM > seqlen_q) {
                     #pragma unroll
                     for (int mi = 0; mi < size<0>(scores); ++mi) {
@@ -2130,7 +2134,7 @@ struct CollectiveMainloopBwdSm90Fp8V10 {
                     if constexpr (Has_softcap) { dS(mi, ni) *= dtanh(mi, ni); }
                 }
             }
-            if constexpr (Varlen) {
+            if constexpr (Varlen && kTailQ) {
                 if ((m_block + 1) * kBlockM > seqlen_q) {
                     #pragma unroll
                     for (int mi = 0; mi < size<0>(dS); ++mi) {
@@ -2733,35 +2737,44 @@ struct CollectiveMainloopBwdSm90Fp8V10 {
             }
         };
 
+        static constexpr int kBlockM = get<0>(TileShape_MNK{});
+        static constexpr int kBlockN = get<1>(TileShape_MNK{});
+        int const m_block_full_q_end = Varlen ? (seqlen_q / kBlockM) : m_block_max;
+
         // We have separate iterations with causal masking. Not necessary for hdim 128 but for hdim 64
         // this helps quite a bit to not have to do causal masking for most of the iterations.
         if constexpr ((Is_causal || Is_local) && SeparateMaskingIterations) {
             auto mask_fn = [&](auto& tSrS, int m_block) { mask.template apply<true /*Seqlenk_mask*/, Is_causal, Is_local>(tSrS, m_block, n_block); };
-            static constexpr int kBlockM = get<0>(TileShape_MNK{});
             int const m_block_masking_max = ((n_block + 1) * kBlockN - 1 + seqlen_q - seqlen_k - params.window_size_right) / kBlockM + 1;
             CUTLASS_PRAGMA_NO_UNROLL
-            for (; m_block < std::min(m_block_max, m_block_masking_max); ++m_block) {
-                if constexpr (kHalves == 1) { bwd_step(m_block, mask_fn); } else { bwd_step2(m_block, mask_fn); }
+            for (; m_block < std::min(m_block_full_q_end, m_block_masking_max); ++m_block) {
+                if constexpr (kHalves == 1) { bwd_step(m_block, mask_fn, cute::false_type{}); } else { bwd_step2(m_block, mask_fn); }
             }
         }
 
-        static constexpr int kBlockM = get<0>(TileShape_MNK{});
-        static constexpr int kBlockN = get<1>(TileShape_MNK{});
         int const m_block_max_before_local_mask = !Is_local || !SeparateMaskingIterations
-            ? m_block_max
-            : std::min(m_block_max, (n_block * kBlockN + seqlen_q - seqlen_k + params.window_size_left) / kBlockM);
+            ? m_block_full_q_end
+            : std::min(m_block_full_q_end, (n_block * kBlockN + seqlen_q - seqlen_k + params.window_size_left) / kBlockM);
 
         auto mask_fn = [&](auto& tSrS, int m_block) { mask.template apply<true /*Seqlenk_mask*/, Is_causal && !SeparateMaskingIterations, Is_local && !SeparateMaskingIterations>(tSrS, m_block, n_block); };
         CUTLASS_PRAGMA_NO_UNROLL
         for (; m_block < m_block_max_before_local_mask; ++m_block) {
-            if constexpr (kHalves == 1) { bwd_step(m_block, mask_fn); } else { bwd_step2(m_block, mask_fn); }
+            if constexpr (kHalves == 1) { bwd_step(m_block, mask_fn, cute::false_type{}); } else { bwd_step2(m_block, mask_fn); }
         }
 
         if constexpr (Is_local && SeparateMaskingIterations) {
             auto mask_fn = [&](auto& tSrS, int m_block) { mask.template apply<true /*Seqlenk_mask*/, false /*Causal_mask*/, Is_local>(tSrS, m_block, n_block); };
             CUTLASS_PRAGMA_NO_UNROLL
-            for (; m_block < m_block_max; ++m_block) {
-                if constexpr (kHalves == 1) { bwd_step(m_block, mask_fn); } else { bwd_step2(m_block, mask_fn); }
+            for (; m_block < m_block_full_q_end; ++m_block) {
+                if constexpr (kHalves == 1) { bwd_step(m_block, mask_fn, cute::false_type{}); } else { bwd_step2(m_block, mask_fn); }
+            }
+        }
+
+        if constexpr (Varlen && kHalves == 1) {
+            if (m_block < m_block_max) {
+                auto tail_mask_fn = [&](auto& tSrS, int m_block) { mask.template apply<true /*Seqlenk_mask*/, Is_causal, Is_local>(tSrS, m_block, n_block); };
+                bwd_step(m_block, tail_mask_fn, cute::true_type{});
+                ++m_block;
             }
         }
 

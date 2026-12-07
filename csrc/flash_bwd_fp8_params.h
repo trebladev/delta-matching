@@ -104,6 +104,7 @@ struct Flash_fwd_fp8_params : public Flash_fwd_params {
     int total_out;               // Total unpadded output tokens (used when cu_seqlens_out != nullptr)
     int num_seqs;
     bool is_varlen;
+    int* varlen_tile_map;        // Optional GPU-built LPT fwd tile map ([2 * total_p128 + 1] ints: int2 map + valid count)
     float const* q8s_ptr;
     float const* k8s_ptr;
     float const* v8s_ptr;

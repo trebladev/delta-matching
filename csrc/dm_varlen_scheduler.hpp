@@ -17,6 +17,24 @@
 
 namespace flash {
 
+// Compute power-of-2 L2 swizzle factor in [1, max_units] keeping working set <= l2_bytes.
+inline int dm_l2_swizzle_pow2(int64_t bytes_per_unit, int max_units, int64_t l2_bytes = 32LL * 1024 * 1024) {
+    if (max_units <= 1) { return 1; }
+    if (bytes_per_unit <= 0 || bytes_per_unit >= l2_bytes) { return 1; }
+    int64_t const fit = l2_bytes / bytes_per_unit;
+    int sw = 1;
+    while ((sw << 1) <= fit && (sw << 1) <= max_units) { sw <<= 1; }
+    return sw;
+}
+
+// Compute query-head L2 swizzle for kernels sharing per-KV-head tensors (Fwd K/V, Pass 2 Kt, Pass 0 K/V).
+inline int dm_l2_kv_head_swizzle(int64_t bytes_per_kv_head, int num_heads, int num_heads_k, int64_t l2_bytes = 32LL * 1024 * 1024) {
+    int const n_rep = num_heads_k > 0 ? (num_heads / num_heads_k) : 1;
+    int const kv_sw = dm_l2_swizzle_pow2(bytes_per_kv_head, num_heads_k, l2_bytes);
+    int const sw = kv_sw * n_rep;
+    return sw < num_heads ? sw : num_heads;
+}
+
 template <
     int kBlock,
     int NumMmaThreads = 2 * cutlass::NumThreadsPerWarpGroup,
@@ -40,20 +58,30 @@ public:
         int num_head;
         int num_batch;
         int qhead_per_khead;
+        int swizzle;
         int* const tile_count_semaphore;
         int const* const seqlens_actual;
+        int2 const* const fwd_map;
+        int const* const num_valid_m_ptr;
     };
 
     static Params
     to_underlying_arguments(TileSchedulerArguments const& args) {
         assert(args.tile_count_semaphore != nullptr);
         assert(args.seqused != nullptr);
+        int const num_heads_k = args.qhead_per_khead > 0 ? (args.num_head / args.qhead_per_khead) : args.num_head;
+        int64_t const bytes_per_kv_head =
+            int64_t(args.seqlen_k) * int64_t(args.headdim + args.headdim_v) * int64_t(args.element_size);
+        int const swizzle = dm_l2_kv_head_swizzle(bytes_per_kv_head, args.num_head, num_heads_k, 16LL * 1024 * 1024);
         return {
             args.num_head,
             args.num_batch,
             args.qhead_per_khead,
+            swizzle,
             args.tile_count_semaphore,
-            args.seqused
+            args.seqused,
+            reinterpret_cast<int2 const*>(args.varlen_batch_idx_ptr),
+            args.num_m_blocks_ptr
         };
     }
 
@@ -87,6 +115,41 @@ public:
     CUTLASS_DEVICE
     WorkTileInfo
     tile_idx_to_work_tile(Params const& params, int next_tile_idx, WorkTileInfo const& current_work) const {
+        if (params.fwd_map != nullptr && params.num_valid_m_ptr != nullptr) {
+            int const num_valid_m = *params.num_valid_m_ptr;
+            if (num_valid_m <= 0 || next_tile_idx >= num_valid_m * params.num_head) {
+                return {next_tile_idx, 0, 0, params.num_batch};
+            }
+            int const nheads_in_l2 = params.swizzle;
+            int const mh_in_l2 = nheads_in_l2 * num_valid_m;
+            int const section_idx = next_tile_idx / mh_in_l2;
+            int const l2_mod = next_tile_idx - section_idx * mh_in_l2;
+            int const nheads_rem = params.num_head - section_idx * nheads_in_l2;
+            int const nheads_sec = nheads_in_l2 <= nheads_rem ? nheads_in_l2 : nheads_rem;
+            int const r = l2_mod / nheads_sec;
+            int const bidh = section_idx * nheads_in_l2 + (l2_mod - r * nheads_sec);
+            int2 const tm = params.fwd_map[r];
+            return {next_tile_idx, tm.y, bidh, tm.x};
+        }
+        if (params.num_batch == 1) {
+            int const actual = params.seqlens_actual[0];
+            int const num_blocks = actual > 0 ? cute::ceil_div(actual, kBlock) : 0;
+            if (num_blocks <= 0 || next_tile_idx >= num_blocks * params.num_head) {
+                return {next_tile_idx, 0, 0, 1};
+            }
+            int const nheads_in_l2 = params.swizzle;
+            int const mh_in_l2 = nheads_in_l2 * num_blocks;
+            int const section_idx = next_tile_idx / mh_in_l2;
+            int const l2_mod = next_tile_idx - section_idx * mh_in_l2;
+            int const nheads_rem = params.num_head - section_idx * nheads_in_l2;
+            int const nheads_sec = nheads_in_l2 <= nheads_rem ? nheads_in_l2 : nheads_rem;
+            int block = l2_mod / nheads_sec;
+            int const bidh = section_idx * nheads_in_l2 + (l2_mod - block * nheads_sec);
+            if constexpr (LPT && !IsBwd) {
+                block = num_blocks - 1 - block;
+            }
+            return {next_tile_idx, block, bidh, 0};
+        }
         int const lane = threadIdx.x % cutlass::NumThreadsPerWarp;
         auto get_num_blocks = [&](int bidb_start) {
             int const batch_idx = lane + bidb_start;
@@ -126,7 +189,7 @@ public:
         int const mh_block = next_tile_idx - group_start_tile;
         int block, bidh;
         if constexpr (LPT) {
-            // Group Q heads sharing the same KV head for L2 cache reuse, longest tiles first.
+            // Long-context per-sequence fallback: keep 1 KV head per L2 section to avoid thrashing L2 across long seqs.
             int const nheads_in_l2 = params.qhead_per_khead;
             int const mh_in_l2 = nheads_in_l2 * num_blocks;
             int const section_idx = mh_block / mh_in_l2;
@@ -244,24 +307,6 @@ int64_t dm_varlen_ds_row_offset(int mb, int nbn_seq) {
     }
 }
 
-// Compute power-of-2 L2 swizzle factor in [1, max_units] keeping working set <= l2_bytes.
-inline int dm_l2_swizzle_pow2(int64_t bytes_per_unit, int max_units, int64_t l2_bytes = 32LL * 1024 * 1024) {
-    if (max_units <= 1) { return 1; }
-    if (bytes_per_unit <= 0 || bytes_per_unit >= l2_bytes) { return 1; }
-    int64_t const fit = l2_bytes / bytes_per_unit;
-    int sw = 1;
-    while ((sw << 1) <= fit && (sw << 1) <= max_units) { sw <<= 1; }
-    return sw;
-}
-
-// Compute query-head L2 swizzle for kernels sharing per-KV-head tensors (Pass 2 Kt, Pass 0 K/V).
-inline int dm_l2_kv_head_swizzle(int64_t bytes_per_kv_head, int num_heads, int num_heads_k, int64_t l2_bytes = 32LL * 1024 * 1024) {
-    int const n_rep = num_heads_k > 0 ? (num_heads / num_heads_k) : 1;
-    int const kv_sw = dm_l2_swizzle_pow2(bytes_per_kv_head, num_heads_k, l2_bytes);
-    int const sw = kv_sw * n_rep;
-    return sw < num_heads ? sw : num_heads;
-}
-
 struct DML2SwizzleParams {
     int num_block;
     int num_head;
@@ -331,8 +376,65 @@ int dm_next_pow2(int n) {
     return p;
 }
 
+// 1-CTA GPU builder for varlen Forward: builds compact globally LPT-sorted fwd_map[0..total_valid-1]
+// of {seq_idx, m_block} across all sequences and writes total_valid to *num_valid_m_ptr (zero host sync).
+template <int kBlockM, bool Is_causal>
+__global__ void __launch_bounds__(256, 1)
+dm_build_fwd_tile_map_kernel(
+    int const* __restrict__ cu_seqlens_padded,
+    int const* __restrict__ seqlens_actual,
+    int num_seqs,
+    int total_p128,
+    int2* __restrict__ fwd_map,
+    int* __restrict__ num_valid_m_ptr
+) {
+    __shared__ uint32_t s[kDMMaxSortTiles];
+    __shared__ int valid_cnt;
+    int const tid = int(threadIdx.x);
+    if (tid == 0) { valid_cnt = 0; }
+    __syncthreads();
+    if (fwd_map == nullptr || total_p128 <= 0 || total_p128 > kDMMaxSortTiles) {
+        if (tid == 0 && num_valid_m_ptr != nullptr) { *num_valid_m_ptr = 0; }
+        return;
+    }
+    int const P = dm_next_pow2(total_p128);
+    int local_valid = 0;
+    for (int idx = tid; idx < P; idx += 256) {
+        uint32_t kv = 0xFFFFFFFFu;
+        if (idx < total_p128) {
+            int const pos = idx * 128;
+            int const b = dm_varlen_locate_seq(cu_seqlens_padded, num_seqs, pos);
+            int const start = cu_seqlens_padded[b];
+            int const local_m = (pos - start) / 128;
+            int const actual = seqlens_actual[b];
+            int const n_m = actual > 0 ? ((actual + kBlockM - 1) / kBlockM) : 0;
+            if (local_m < n_m) {
+                int const key_end = Is_causal ? min((local_m + 1) * kBlockM, actual) : actual;
+                int const work = (key_end + 63) / 64;
+                uint32_t const inv_work = 65535u - uint32_t(work < 65535 ? work : 65535);
+                kv = (inv_work << 16) | uint32_t(idx);
+                ++local_valid;
+            }
+        }
+        s[idx] = kv;
+    }
+    if (local_valid > 0) { atomicAdd(&valid_cnt, local_valid); }
+    __syncthreads();
+    if (P > 1) { dm_block_bitonic_sort_u32(s, P, tid); }
+    int const total_valid = valid_cnt;
+    if (tid == 0 && num_valid_m_ptr != nullptr) { *num_valid_m_ptr = total_valid; }
+    for (int r = tid; r < total_valid; r += 256) {
+        int const g = int(s[r] & 0xFFFFu);
+        int const pos = g * 128;
+        int const b = dm_varlen_locate_seq(cu_seqlens_padded, num_seqs, pos);
+        int const local_m = (pos - cu_seqlens_padded[b]) / 128;
+        fwd_map[r] = make_int2(b, local_m);
+    }
+}
+
 // 2-CTA GPU builder for varlen backward Pass 1 (CTA 0: nb_map) and Pass 2 (CTA 1: mb_map).
 // Sorts global tiles descending by causal/full work (ties: seq_idx asc, local block asc).
+// For D=256 (kBlockN == 64), Pass 2 uses 2-WG 128-row CTA pairs {b, local_mb0} (total_mb == total_padded/128).
 template <int kBlockN, bool Is_causal>
 __global__ void __launch_bounds__(256, 1)
 dm_build_bwd_tile_maps_kernel(
@@ -379,17 +481,23 @@ dm_build_bwd_tile_maps_kernel(
         }
     } else {
         if (mb_map == nullptr || total_mb <= 0 || total_mb > kDMMaxSortTiles) { return; }
+        constexpr int kP2Rows = (kBlockN == 64) ? 128 : 64;
         int const P = dm_next_pow2(total_mb);
         for (int idx = tid; idx < P; idx += 256) {
             if (idx < total_mb) {
-                int const pos = idx * 64;
+                int const pos = idx * kP2Rows;
                 int const b = dm_varlen_locate_seq(cu_seqlens_padded, num_seqs, pos);
-                int const local_mb = (pos - cu_seqlens_padded[b]) / 64;
+                int const local_mb0 = (pos - cu_seqlens_padded[b]) / 64;
                 int const actual = seqlens_actual[b];
                 int work = 0;
-                if (local_mb * 64 < actual) {
+                if (local_mb0 * 64 < actual) {
                     int const nbn_act = (actual + kBlockN - 1) / kBlockN;
-                    work = Is_causal ? min(((local_mb + 1) * 64 - 1) / kBlockN + 1, nbn_act) : nbn_act;
+                    if constexpr (kP2Rows == 128) {
+                        int const mb_last = ((local_mb0 + 1) * 64 < actual) ? (local_mb0 + 1) : local_mb0;
+                        work = Is_causal ? min(mb_last + 1, nbn_act) : nbn_act;
+                    } else {
+                        work = Is_causal ? min(((local_mb0 + 1) * 64 - 1) / kBlockN + 1, nbn_act) : nbn_act;
+                    }
                 }
                 uint32_t const inv_work = 65535u - uint32_t(work < 65535 ? work : 65535);
                 s[idx] = (inv_work << 16) | uint32_t(idx);
@@ -401,10 +509,10 @@ dm_build_bwd_tile_maps_kernel(
         if (P > 1) { dm_block_bitonic_sort_u32(s, P, tid); }
         for (int r = tid; r < total_mb; r += 256) {
             int const g = int(s[r] & 0xFFFFu);
-            int const pos = g * 64;
+            int const pos = g * kP2Rows;
             int const b = dm_varlen_locate_seq(cu_seqlens_padded, num_seqs, pos);
-            int const local_mb = (pos - cu_seqlens_padded[b]) / 64;
-            mb_map[r] = make_int2(b, local_mb);
+            int const local_mb0 = (pos - cu_seqlens_padded[b]) / 64;
+            mb_map[r] = make_int2(b, local_mb0);
         }
     }
 }
@@ -576,9 +684,9 @@ public:
         assert(args.cu_seqlens != nullptr);
         assert(args.seqused != nullptr);
         // Q, dO, Qt, dOt are 4 FP8 tensors per query head -> 4 * total_padded * D bytes/head.
-        // Budget 16 MB of L2 for Q/dO/Qt/dOt so concurrent dS8 streaming writes do not evict them.
+        // Budget 24 MB of H200's 50 MB L2 for Q/dO/Qt/dOt (keeps swizzle=4 at 8k and avoids swizzle=1 at 32k).
         int64_t const bytes_per_head = 4LL * int64_t(args.seqlen_k) * int64_t(args.headdim);
-        int const swizzle = dm_l2_swizzle_pow2(bytes_per_head, args.num_head, 16LL * 1024 * 1024);
+        int const swizzle = dm_l2_swizzle_pow2(bytes_per_head, args.num_head, 24LL * 1024 * 1024);
         return {
             args.num_blocks * args.num_head,
             dm_make_l2_swizzle(args.num_blocks, args.num_head, swizzle),

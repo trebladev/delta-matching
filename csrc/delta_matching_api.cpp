@@ -262,6 +262,14 @@ std::tuple<at::Tensor, at::Tensor> fwd_fp8_core(
         return {o.zero_(), lse.zero_()};
     }
     at::Tensor tile_count_sem = torch::zeros({1}, opts.dtype(at::kInt));
+    at::Tensor varlen_fwd_map;
+    // Use cross-sequence global LPT fwd_map when sequences are short/medium (avg_seq <= 2048)
+    // and total K+V per KV head fits L2 (<= 16 MB), balancing tail waves without L2 thrashing.
+    if (is_varlen && is_causal && num_seqs > 1 && (seqlen_q / 128) <= 4096
+            && (seqlen_q / num_seqs) <= 2048
+            && int64_t(seqlen_q) * 2 * head_size <= 16LL * 1024 * 1024) {
+        varlen_fwd_map = torch::empty({int64_t(seqlen_q / 128) * 2 + 1}, opts.dtype(at::kInt));
+    }
 
     Flash_fwd_fp8_params params{};
     params.b = batch_size;
@@ -299,6 +307,7 @@ std::tuple<at::Tensor, at::Tensor> fwd_fp8_core(
     params.nblk_k = k8s.size(2);
     params.num_seqs = num_seqs;
     params.is_varlen = is_varlen;
+    params.varlen_tile_map = varlen_fwd_map.defined() ? varlen_fwd_map.data_ptr<int>() : nullptr;
     params.cu_seqlens_padded = is_varlen ? cu_seqlens_padded.data_ptr<int>() : nullptr;
     params.seqlens_actual = is_varlen ? seqlens_actual.data_ptr<int>() : nullptr;
     params.cu_seqlens_out = unpadded_out ? cu_seqlens_out->data_ptr<int>() : nullptr;
@@ -1309,9 +1318,9 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> bwd_fp8_varlen_core(
     at::Tensor tile_map;
     if (num_seqs > 1) {
         int const total_nb = total_padded / kbn;
-        int const total_mb = total_padded / 64;
+        int const total_p2 = total_padded / (head_size == 256 ? 128 : 64);
         int64_t const n_ints = (total_nb <= 4096 ? int64_t(total_nb) * 2 : 0)
-                             + (total_mb <= 4096 ? int64_t(total_mb) * 2 : 0);
+                             + (total_p2 <= 4096 ? int64_t(total_p2) * 2 : 0);
         if (n_ints > 0) {
             tile_map = torch::empty({n_ints}, opts.dtype(at::kInt));
         }

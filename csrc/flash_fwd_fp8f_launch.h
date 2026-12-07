@@ -166,6 +166,19 @@ void run_flash_fwd_fp8f_impl(Flash_fwd_fp8_params &params, cudaStream_t stream) 
         }
     }();
 
+    int2* fwd_map = nullptr;
+    int* num_valid_m_ptr = nullptr;
+    if constexpr (Varlen) {
+        int const total_p128 = seqlen_q / 128;
+        if (params.num_seqs > 1 && total_p128 > 0 && total_p128 <= flash::kDMMaxSortTiles && params.varlen_tile_map != nullptr) {
+            fwd_map = reinterpret_cast<int2*>(params.varlen_tile_map);
+            num_valid_m_ptr = params.varlen_tile_map + total_p128 * 2;
+            flash::dm_build_fwd_tile_map_kernel<kBlockM, Is_causal><<<1, 256, 0, stream>>>(
+                params.cu_seqlens_padded, params.seqlens_actual, params.num_seqs, total_p128, fwd_map, num_valid_m_ptr);
+            { cudaError_t e_ = cudaGetLastError(); if (e_ != cudaSuccess) { fprintf(stderr, "[delta_matching fwd varlen] tile-map: %s\n", cudaGetErrorString(e_)); exit(1); } }
+        }
+    }
+
     int num_blocks_m = cutlass::ceil_div(params.seqlen_q, get<0>(TileShape_MNK{}));
     num_blocks_m = cutlass::round_up(num_blocks_m, size<0>(ClusterShape{}));
     typename flash::TileSchedulerArguments scheduler_args {
@@ -175,7 +188,7 @@ void run_flash_fwd_fp8f_impl(Flash_fwd_fp8_params &params, cudaStream_t stream) 
         params.seqlen_k, params.d, params.dv, sizeof(Element),
         params.tile_count_semaphore, Varlen ? params.cu_seqlens_padded : nullptr,
         Varlen ? params.seqlens_actual : nullptr,
-        nullptr, nullptr, nullptr, nullptr
+        nullptr, num_valid_m_ptr, reinterpret_cast<int const*>(fwd_map), nullptr
     };
 
     int device;
