@@ -162,46 +162,58 @@ def unpack_varlen_tensor(
 # ----------------------------------------------------------------------------- Triton K-Centering (Varlen)
 @triton.jit
 def _kmean_varlen_partial_kernel(
-    K,        # (TotalPaddedTokens, Hk, D) bf16 with strides (skn, skh, skd)
-    CU,       # int32 [B + 1]
+    K,        # (T_src, Hk, D) bf16 with strides (skn, skh, skd)
+    CU_PAD,   # int32 [B + 1]
+    CU_SRC,   # int32 [B] or [B + 1] (source token start offsets; equals CU_PAD in packed mode)
     ACTUAL,   # int32 [B]
-    KP,       # fp32 [B * Hk, max_chunks, D] contiguous
-    Hk, max_chunks,
+    KP,       # fp32 [Hk, total_chunks, D] contiguous
+    B, total_chunks,
     skn, skh, skd,
     D: tl.constexpr,
     BD: tl.constexpr,
 ):
-    """KP[bh, j, d] = sum of K[seq, 64j:64j+64, d] over valid tokens (masked last chunk).
-    One program per (seq*head, 64-row chunk, D-chunk); bitwise the serial 64-row term."""
-    pid_bh = tl.program_id(0)
-    pid_j = tl.program_id(1)
+    """KP[h, pid_c, d] = sum of K[seq, 64j:64j+64, d] over valid tokens (masked last chunk).
+    1-D chunk grid over T_pad // 64 (O(T) memory & launches, bitwise identical to serial)."""
+    pid_c = tl.program_id(0)
+    pid_h = tl.program_id(1)
     pid_d = tl.program_id(2)
-    b = pid_bh // Hk
-    h = pid_bh % Hk
-    start = tl.load(CU + b)
+    tok0 = pid_c * 64
+
+    lo = 0
+    hi = B
+    while lo + 1 < hi:
+        mid = (lo + hi) >> 1
+        if tl.load(CU_PAD + mid) <= tok0:
+            lo = mid
+        else:
+            hi = mid
+    b = lo
+    pad_start = tl.load(CU_PAD + b)
     actual = tl.load(ACTUAL + b)
-    rd = pid_d * BD + tl.arange(0, BD)
-    n = pid_j * 64
+    n = tok0 - pad_start
     if n >= actual:
         return
+    src_start = tl.load(CU_SRC + b)
+    rd = pid_d * BD + tl.arange(0, BD)
     rn = n + tl.arange(0, 64)
     mask_n = rn < actual
     off = (
-        (start.to(tl.int64) + rn.to(tl.int64))[:, None] * skn
-        + h.to(tl.int64) * skh
+        (src_start.to(tl.int64) + rn.to(tl.int64))[:, None] * skn
+        + pid_h.to(tl.int64) * skh
         + rd.to(tl.int64)[None, :] * skd
     )
     x = tl.load(K + off, mask=mask_n[:, None], other=0.0).to(tl.float32)
     s = tl.sum(x, axis=0)
-    tl.store(KP + (pid_bh.to(tl.int64) * max_chunks + pid_j) * D + rd, s)
+    tl.store(KP + (pid_h.to(tl.int64) * total_chunks + pid_c) * D + rd, s)
 
 
 @triton.jit
 def _kmean_varlen_fold_kernel(
-    KP,       # fp32 [B * Hk, max_chunks, D] contiguous
+    KP,       # fp32 [Hk, total_chunks, D] contiguous
+    CU_PAD,   # int32 [B + 1]
     ACTUAL,   # int32 [B]
     KM,       # fp32 [B, Hk, D] contiguous
-    Hk, max_chunks,
+    Hk, total_chunks,
     D: tl.constexpr,
     BD: tl.constexpr,
 ):
@@ -209,14 +221,16 @@ def _kmean_varlen_fold_kernel(
     pid_bh = tl.program_id(0)
     pid_d = tl.program_id(1)
     b = pid_bh // Hk
+    h = pid_bh % Hk
     actual = tl.load(ACTUAL + b)
     rd = pid_d * BD + tl.arange(0, BD)
     acc = tl.zeros([BD], dtype=tl.float32)
     if actual > 0:
+        c0 = tl.load(CU_PAD + b) // 64
         n = 0
         j = 0
         while n < actual:
-            acc += tl.load(KP + (pid_bh.to(tl.int64) * max_chunks + j) * D + rd)
+            acc += tl.load(KP + (h.to(tl.int64) * total_chunks + c0 + j) * D + rd)
             j += 1
             n += 64
         acc = acc / actual.to(tl.float32)
@@ -225,8 +239,8 @@ def _kmean_varlen_fold_kernel(
 
 @triton.jit
 def _kmean_varlen_serial_kernel(
-    K,        # (TotalPaddedTokens, Hk, D) bf16 with strides (skn, skh, skd)
-    CU,       # int32 [B + 1]
+    K,        # (T_src, Hk, D) bf16 with strides (skn, skh, skd)
+    CU_SRC,   # int32 [B] or [B + 1]
     ACTUAL,   # int32 [B]
     KM,       # fp32 [B, Hk, D] contiguous
     Hk,
@@ -239,7 +253,7 @@ def _kmean_varlen_serial_kernel(
     pid_d = tl.program_id(1)
     b = pid_bh // Hk
     h = pid_bh % Hk
-    start = tl.load(CU + b)
+    start = tl.load(CU_SRC + b)
     actual = tl.load(ACTUAL + b)
     rd = pid_d * BD + tl.arange(0, BD)
     acc = tl.zeros([BD], dtype=tl.float32)
@@ -261,39 +275,45 @@ def _kmean_varlen_serial_kernel(
 
 
 def kmean_varlen(
-    k: torch.Tensor, cu_seqlens_padded: torch.Tensor, seqlens_actual: torch.Tensor
+    k: torch.Tensor,
+    cu_seqlens_padded: torch.Tensor,
+    seqlens_actual: torch.Tensor,
+    cu_seqlens_src: torch.Tensor | None = None,
+    total_padded: int | None = None,
 ) -> torch.Tensor:
     """Compute per-sequence, per-head FP32 mean of K over valid tokens only.
-    k: (TotalPaddedTokens, Hk, D) bf16 CUDA -> KM: (B, Hk, D) fp32 contiguous.
+    k: (T_src, Hk, D) bf16 CUDA -> KM: (B, Hk, D) fp32 contiguous.
     Short sequences (avg padded length <= 512): one serial launch.
-    Longer: parallel per-64-row partials plus a serial fold in the original
-    chunk order (bitwise the serial kernel)."""
+    Longer: 1-D parallel per-64-row partials (O(T) workspace) plus a serial fold
+    in the original chunk order (bitwise the serial kernel)."""
     if k.dim() != 3:
         raise ValueError(f"delta_matching: packed K must be 3-D (T, Hk, D), got {k.dim()}-D")
-    T, Hk, D = k.shape
+    T_src, Hk, D = k.shape
     B = seqlens_actual.shape[0]
+    T_pad = T_src if total_padded is None else int(total_padded)
+    cu_src = cu_seqlens_padded if cu_seqlens_src is None else cu_seqlens_src
     km = torch.zeros((B, Hk, D), device=k.device, dtype=torch.float32)
-    if B == 0 or Hk == 0 or T == 0:
+    if B == 0 or Hk == 0 or T_src == 0 or T_pad == 0:
         return km
     BD = 64 if D % 64 == 0 else D
-    avg = T // max(B, 1)
-    if avg <= 512:
+    avg = T_pad // max(B, 1)
+    if avg <= 512 or (T_pad % 64 != 0):
         _kmean_varlen_serial_kernel[(B * Hk, D // BD)](
-            k, cu_seqlens_padded, seqlens_actual, km,
+            k, cu_src, seqlens_actual, km,
             Hk, k.stride(0), k.stride(1), k.stride(2),
             D=D, BD=BD,
         )
         return km
-    max_chunks = (T + 63) // 64
-    kp = torch.empty((B * Hk, max_chunks, D), device=k.device, dtype=torch.float32)
-    _kmean_varlen_partial_kernel[(B * Hk, max_chunks, D // BD)](
-        k, cu_seqlens_padded, seqlens_actual, kp,
-        Hk, max_chunks, k.stride(0), k.stride(1), k.stride(2),
+    total_chunks = T_pad // 64
+    kp = torch.empty((Hk, total_chunks, D), device=k.device, dtype=torch.float32)
+    _kmean_varlen_partial_kernel[(total_chunks, Hk, D // BD)](
+        k, cu_seqlens_padded, cu_src, seqlens_actual, kp,
+        B, total_chunks, k.stride(0), k.stride(1), k.stride(2),
         D=D, BD=BD,
     )
     _kmean_varlen_fold_kernel[(B * Hk, D // BD)](
-        kp, seqlens_actual, km,
-        Hk, max_chunks,
+        kp, cu_seqlens_padded, seqlens_actual, km,
+        Hk, total_chunks,
         D=D, BD=BD, num_warps=1,
     )
     return km
@@ -302,9 +322,10 @@ def kmean_varlen(
 # ----------------------------------------------------------------------------- Triton Varlen Q / K / V Quantizers
 @triton.jit
 def _quant_varlen_kernel(
-    X,        # (T, H, D) bf16 with strides (sxn, sxh, sxd)
+    X,        # (T_src, H, D) bf16 with strides (sxn, sxh, sxd)
     KM,       # (B, H, D) fp32 contiguous (used only when MODE == 1)
-    CU,       # int32 [B + 1]
+    CU,       # int32 [B + 1] (padded offsets)
+    CU_SRC,   # int32 [B] or [B + 1] (source token start offsets; equals CU in packed mode)
     ACTUAL,   # int32 [B]
     X8,       # (H, T, D) e4m3 contiguous
     X8S,      # (H, T // BLK) fp32 contiguous
@@ -335,13 +356,16 @@ def _quant_varlen_kernel(
             hi = mid
     b = lo
     seq_start = tl.load(CU + b)
+    src_start = tl.load(CU_SRC + b)
     seq_actual = tl.load(ACTUAL + b)
 
     rm = tok0 + tl.arange(0, BLK)
     rd = tl.arange(0, D)
-    valid = (rm - seq_start) < seq_actual
+    local_m = rm - seq_start
+    valid = local_m < seq_actual
+    rm_src = src_start + local_m
     xin = (
-        rm.to(tl.int64)[:, None] * sxn
+        rm_src.to(tl.int64)[:, None] * sxn
         + pid_h.to(tl.int64) * sxh
         + rd.to(tl.int64)[None, :] * sxd
     )
@@ -369,10 +393,11 @@ def _quant_varlen_kernel(
 
 @triton.jit
 def _quant_kv_varlen_kernel(
-    K,        # (T, Hk, D) bf16 with strides (skn, skh, skd)
-    V,        # (T, Hk, D) bf16 with strides (svn, svh, svd)
+    K,        # (T_src, Hk, D) bf16 with strides (skn, skh, skd)
+    V,        # (T_src, Hk, D) bf16 with strides (svn, svh, svd)
     KM,       # (B, Hk, D) fp32 contiguous
-    CU,       # int32 [B + 1]
+    CU,       # int32 [B + 1] (padded offsets)
+    CU_SRC,   # int32 [B] or [B + 1] (source token start offsets)
     ACTUAL,   # int32 [B]
     K8,       # (Hk, T, D) e4m3 contiguous
     K8S,      # (Hk, T // BLK) fp32 contiguous
@@ -400,16 +425,19 @@ def _quant_kv_varlen_kernel(
             hi = mid
     b = lo
     seq_start = tl.load(CU + b)
+    src_start = tl.load(CU_SRC + b)
     seq_actual = tl.load(ACTUAL + b)
 
     rm = tok0 + tl.arange(0, BLK)
     rd = tl.arange(0, D)
-    valid = (rm - seq_start) < seq_actual
+    local_m = rm - seq_start
+    valid = local_m < seq_actual
+    rm_src = src_start + local_m
     km = tl.load(KM + (b.to(tl.int64) * H + pid_h) * D + rd)
     base = pid_h.to(tl.int64) * T * D + rm.to(tl.int64)[:, None] * D + rd[None, :]
 
     kin = (
-        rm.to(tl.int64)[:, None] * skn
+        rm_src.to(tl.int64)[:, None] * skn
         + pid_h.to(tl.int64) * skh
         + rd.to(tl.int64)[None, :] * skd
     )
@@ -426,7 +454,7 @@ def _quant_kv_varlen_kernel(
     tl.store(K8T + t8_off, tl.trans(q8))
 
     vin = (
-        rm.to(tl.int64)[:, None] * svn
+        rm_src.to(tl.int64)[:, None] * svn
         + pid_h.to(tl.int64) * svh
         + rd.to(tl.int64)[None, :] * svd
     )
@@ -442,8 +470,9 @@ def _quant_kv_varlen_kernel(
 
 @triton.jit
 def _quant_q_varlen_twin_kernel(
-    X,        # (T, H, D) bf16 with strides (sxn, sxh, sxd)
-    CU,       # int32 [B + 1]
+    X,        # (T_src, H, D) bf16 with strides (sxn, sxh, sxd)
+    CU,       # int32 [B + 1] (padded offsets)
+    CU_SRC,   # int32 [B] or [B + 1] (source token start offsets)
     ACTUAL,   # int32 [B]
     X8,       # (H, T, D) e4m3 contiguous
     X8S,      # (H, T // BLK) fp32 contiguous
@@ -472,11 +501,14 @@ def _quant_q_varlen_twin_kernel(
             hi = mid
     b = lo
     seq_start = tl.load(CU + b)
+    src_start = tl.load(CU_SRC + b)
     seq_actual = tl.load(ACTUAL + b)
 
     rm_full = tok0 + tl.arange(0, BLK)
-    valid_full = (rm_full - seq_start) < seq_actual
-    xin_row_full = rm_full.to(tl.int64)[:, None] * sxn + pid_h.to(tl.int64) * sxh
+    local_full = rm_full - seq_start
+    valid_full = local_full < seq_actual
+    rm_src_full = src_start + local_full
+    xin_row_full = rm_src_full.to(tl.int64)[:, None] * sxn + pid_h.to(tl.int64) * sxh
 
     amax = tl.zeros([1], dtype=tl.float32)
     for c in tl.static_range(D // BD):
@@ -490,8 +522,10 @@ def _quant_q_varlen_twin_kernel(
     # Emit [64, BD] chunks so two-store fused twin avoids the ptxas 12.8 [128, 64] hazard.
     for m_sub in tl.static_range(BLK // 64):
         rm = tok0 + m_sub * 64 + tl.arange(0, 64)
-        valid = (rm - seq_start) < seq_actual
-        xin_row = rm.to(tl.int64)[:, None] * sxn + pid_h.to(tl.int64) * sxh
+        local_m = rm - seq_start
+        valid = local_m < seq_actual
+        rm_src = src_start + local_m
+        xin_row = rm_src.to(tl.int64)[:, None] * sxn + pid_h.to(tl.int64) * sxh
         base = pid_h.to(tl.int64) * T * D + rm.to(tl.int64)[:, None] * D
         pos = (rm & -16) | ((rm & 6) << 1) | ((rm & 8) >> 2) | (rm & 1)
         for c in tl.static_range(D // BD):
@@ -534,11 +568,15 @@ def quant_q_varlen(
     seqlens_actual: torch.Tensor,
     blk: int | None = None,
     want_twin: bool = True,
+    cu_seqlens_src: torch.Tensor | None = None,
+    total_padded: int | None = None,
 ):
-    """Quantize packed Q (T, H, D) bf16 -> (Q8 [H, T, D], Q8s [H, T//blk], Qt [H, D, T] | None)."""
-    T, H, D = q.shape
+    """Quantize packed or unpadded Q (T_src, H, D) bf16 -> (Q8 [H, T_pad, D], Q8s [H, T_pad//blk], Qt [H, D, T_pad] | None)."""
+    T_src, H, D = q.shape
+    T = T_src if total_padded is None else int(total_padded)
     blk_q = _blocks(D)[0] if blk is None else int(blk)
     cu, actual, B = _check_varlen_meta(cu_seqlens_padded, seqlens_actual, T, q.device, blk_q)
+    cu_src = cu if cu_seqlens_src is None else cu_seqlens_src.contiguous()
     dev = q.device
     Q8 = torch.empty((H, T, D), device=dev, dtype=torch.float8_e4m3fn)
     Q8s = torch.empty((H, T // blk_q), device=dev, dtype=torch.float32)
@@ -551,7 +589,7 @@ def quant_q_varlen(
     if fused:
         Qt = torch.empty((H, D, T), device=dev, dtype=torch.float8_e4m3fn)
         _quant_q_varlen_twin_kernel[(T // blk_q, H)](
-            q, cu, actual, Q8, Q8s, Qt, T, B,
+            q, cu, cu_src, actual, Q8, Q8s, Qt, T, B,
             q.stride(0), q.stride(1), q.stride(2),
             SM=sm, BLK=blk_q, D=D, BD=64, WANT_T8=True, TWIN_MODE=_producers.TWIN_MODE,
             num_warps=8,
@@ -560,7 +598,7 @@ def quant_q_varlen(
         return Q8, Q8s, Qt
 
     _quant_varlen_kernel[(T // blk_q, H)](
-        q, Q8s, cu, actual, Q8, Q8s, Q8, T, B, H,
+        q, Q8s, cu, cu_src, actual, Q8, Q8s, Q8, T, B, H,
         q.stride(0), q.stride(1), q.stride(2),
         SM=sm, BLK=blk_q, D=D, MODE=0, WANT_T8=False,
         num_warps=8,
@@ -575,14 +613,18 @@ def quant_kv_varlen(
     cu_seqlens_padded: torch.Tensor,
     seqlens_actual: torch.Tensor,
     blk_k: int | None = None,
+    cu_seqlens_src: torch.Tensor | None = None,
+    total_padded: int | None = None,
 ):
     """Center K per sequence over valid tokens only, force pad to 0.0, and quantize K, V.
-    k, v: (T, Hk, D) bf16 -> (K8 [Hk, T, D], K8s [Hk, T//blk_k], kTt [Hk, D, T], V8 [Hk, T, D], V8s [Hk, T//blk_k])."""
-    T, Hk, D = k.shape
-    if v.shape != (T, Hk, D):
+    k, v: (T_src, Hk, D) bf16 -> (K8 [Hk, T_pad, D], K8s [Hk, T_pad//blk_k], kTt [Hk, D, T_pad], V8 [Hk, T_pad, D], V8s [Hk, T_pad//blk_k])."""
+    T_src, Hk, D = k.shape
+    if v.shape != (T_src, Hk, D):
         raise ValueError(f"delta_matching: K and V shapes must match (got {k.shape} vs {v.shape})")
+    T = T_src if total_padded is None else int(total_padded)
     bk = _blocks(D)[1] if blk_k is None else int(blk_k)
     cu, actual, B = _check_varlen_meta(cu_seqlens_padded, seqlens_actual, T, k.device, bk)
+    cu_src = cu if cu_seqlens_src is None else cu_seqlens_src.contiguous()
     dev = k.device
     K8 = torch.empty((Hk, T, D), device=dev, dtype=torch.float8_e4m3fn)
     K8s = torch.empty((Hk, T // bk), device=dev, dtype=torch.float32)
@@ -592,9 +634,9 @@ def quant_kv_varlen(
     if T == 0:
         return K8, K8s, kTt, V8, V8s
 
-    km = kmean_varlen(k, cu, actual)
+    km = kmean_varlen(k, cu, actual, cu_seqlens_src=cu_src, total_padded=T)
     _quant_kv_varlen_kernel[(T // bk, Hk)](
-        k, v, km, cu, actual, K8, K8s, kTt, V8, V8s, T, B, Hk,
+        k, v, km, cu, cu_src, actual, K8, K8s, kTt, V8, V8s, T, B, Hk,
         k.stride(0), k.stride(1), k.stride(2),
         v.stride(0), v.stride(1), v.stride(2),
         BLK=bk, D=D,
@@ -611,9 +653,11 @@ def quant_qkv_varlen(
     seqlens_actual: torch.Tensor,
     want_qt: bool = True,
     blocks: tuple[int, int] | None = None,
+    cu_seqlens_src: torch.Tensor | None = None,
+    total_padded: int | None = None,
 ):
-    """Quantize packed Route-A Q, K, V tensors in single-launch Triton kernels.
-    q: (T, H, D), k/v: (T, Hk, D) bf16 CUDA.
+    """Quantize packed or unpadded Q, K, V tensors in single-launch Triton kernels.
+    q: (T_src, H, D), k/v: (T_src, Hk, D) bf16 CUDA.
     Returns (Q8, Q8s, K8, K8s, V8, V8s, kTt, Qt)."""
     if q.dim() != 3 or k.dim() != 3 or v.dim() != 3:
         raise ValueError("delta_matching: packed q, k, v must be 3-D tensors (TotalPaddedTokens, H, D)")
@@ -621,8 +665,14 @@ def quant_qkv_varlen(
         raise ValueError("delta_matching: packed q, k, v must have matching token and head_dim dimensions")
     blk_q, blk_k = blocks if blocks is not None else _blocks(q.shape[-1])
     with torch.cuda.device(q.device):
-        Q8, Q8s, Qt = quant_q_varlen(q, cu_seqlens_padded, seqlens_actual, blk=blk_q, want_twin=want_qt)
-        K8, K8s, kTt, V8, V8s = quant_kv_varlen(k, v, cu_seqlens_padded, seqlens_actual, blk_k=blk_k)
+        Q8, Q8s, Qt = quant_q_varlen(
+            q, cu_seqlens_padded, seqlens_actual, blk=blk_q, want_twin=want_qt,
+            cu_seqlens_src=cu_seqlens_src, total_padded=total_padded,
+        )
+        K8, K8s, kTt, V8, V8s = quant_kv_varlen(
+            k, v, cu_seqlens_padded, seqlens_actual, blk_k=blk_k,
+            cu_seqlens_src=cu_seqlens_src, total_padded=total_padded,
+        )
     return Q8, Q8s, K8, K8s, V8, V8s, kTt, Qt
 
 
@@ -635,9 +685,10 @@ def quantize_packed_qkv(q, k, v, cu_seqlens_padded, seqlens_actual, D=None):
 # ----------------------------------------------------------------------------- Triton Varlen dO Quantizer (+ stale delta)
 @triton.jit
 def _doq_varlen_kernel(
-    DO,          # bf16 (T, H, D) with strides (sdn, sdh, 1)
-    O,           # bf16 (T, H, D) with strides (son, soh, 1) (WANT_DELTA only)
-    CU,          # int32 [B + 1]
+    DO,          # bf16 (T_src, H, D) with strides (sdn, sdh, 1)
+    O,           # bf16 (T_src, H, D) with strides (son, soh, 1) (WANT_DELTA only)
+    CU,          # int32 [B + 1] (padded offsets)
+    CU_SRC,      # int32 [B] or [B + 1] (source token start offsets)
     ACTUAL,      # int32 [B]
     DO8,         # [H, T, D] e4m3 out
     DO8S,        # [H, T // BM] fp32 out
@@ -670,12 +721,15 @@ def _doq_varlen_kernel(
             hi = mid
     b = lo
     seq_start = tl.load(CU + b)
+    src_start = tl.load(CU_SRC + b)
     seq_actual = tl.load(ACTUAL + b)
 
     rm = tok0 + tl.arange(0, BM)
-    valid = (rm - seq_start) < seq_actual
-    dbase = rm.to(tl.int64)[:, None] * sdn + pid_h.to(tl.int64) * sdh
-    obase = rm.to(tl.int64)[:, None] * son + pid_h.to(tl.int64) * soh
+    local_m = rm - seq_start
+    valid = local_m < seq_actual
+    rm_src = src_start + local_m
+    dbase = rm_src.to(tl.int64)[:, None] * sdn + pid_h.to(tl.int64) * sdh
+    obase = rm_src.to(tl.int64)[:, None] * son + pid_h.to(tl.int64) * soh
     cbase = pid_h.to(tl.int64) * T * D + rm.to(tl.int64)[:, None] * D
 
     # Pass A: block absmax over valid rows only (pad rows treated as 0.0)
@@ -731,19 +785,23 @@ def doq_varlen(
     want_delta: bool = False,
     want_twin: bool = True,
     delta_from_codes: bool = False,
+    cu_seqlens_src: torch.Tensor | None = None,
+    total_padded: int | None = None,
 ):
-    """Quantize packed dO (T, H, D) bf16 -> (dO8 [H, T, D], dO8s [H, T//blk], Dlt [H, T] | None, dOt [H, D, T] | None)."""
+    """Quantize packed or unpadded dO (T_src, H, D) bf16 -> (dO8 [H, T_pad, D], dO8s [H, T_pad//blk], Dlt [H, T_pad] | None, dOt [H, D, T_pad] | None)."""
     if dO.dim() != 3:
         raise ValueError(f"delta_matching: packed dO must be 3-D (T, H, D), got {dO.dim()}-D")
     if dO.dtype != torch.bfloat16:
         raise TypeError(f"delta_matching: packed dO must be bfloat16 (got {dO.dtype})")
     if dO.stride(-1) != 1:
         dO = dO.contiguous()
-    T, H, D = dO.shape
+    T_src, H, D = dO.shape
+    T = T_src if total_padded is None else int(total_padded)
     blk_q = _blocks(D)[0] if blk is None else int(blk)
     cu, actual, B = _check_varlen_meta(cu_seqlens_padded, seqlens_actual, T, dO.device, blk_q)
+    cu_src = cu if cu_seqlens_src is None else cu_seqlens_src.contiguous()
     if want_delta:
-        if O is None or O.shape != (T, H, D) or O.dtype != torch.bfloat16:
+        if O is None or O.shape != (T_src, H, D) or O.dtype != torch.bfloat16:
             raise ValueError("delta_matching: O must be a matching bf16 (T, H, D) tensor when want_delta=True")
         if O.stride(-1) != 1:
             O = O.contiguous()
@@ -763,7 +821,7 @@ def doq_varlen(
     o_arg = O if want_delta else dO
     with torch.cuda.device(dev):
         _doq_varlen_kernel[(T // blk_q, H)](
-            dO, o_arg, cu, actual, dO8, dO8s, dlt, dOt,
+            dO, o_arg, cu, cu_src, actual, dO8, dO8s, dlt, dOt,
             T, B, dO.stride(0), dO.stride(1), o_arg.stride(0), o_arg.stride(1),
             BM=blk_q, D=D, BD=BD, WANT_DELTA=want_delta, WANT_T8=fused,
             TWIN_MODE=_producers.TWIN_MODE,
@@ -866,12 +924,53 @@ def _check_varlen_attn_inputs(q, k, v, cu_seqlens_padded, seqlens_actual, causal
     return cu, actual, B
 
 
+@triton.jit
+def _zero_varlen_slack_kernel(
+    X,        # (T_src, H, D) bf16
+    CU_IN,    # int32 [B + 1]
+    SEQUSED,  # int32 [B]
+    sxn, sxh,
+    D: tl.constexpr,
+):
+    """Zero unused slack rows [CU_IN[b] + SEQUSED[b], CU_IN[b + 1]) when FA3 seqused_q has slack."""
+    b = tl.program_id(0)
+    h = tl.program_id(1)
+    start = tl.load(CU_IN + b)
+    end = tl.load(CU_IN + b + 1)
+    used = tl.load(SEQUSED + b)
+    t0 = start + used
+    nslack = end - t0
+    if nslack <= 0:
+        return
+    rd = tl.arange(0, D)
+    zeros = tl.zeros([D], dtype=tl.bfloat16)
+    base_h = h.to(tl.int64) * sxh
+    i = 0
+    while i < nslack:
+        tl.store(X + (t0 + i).to(tl.int64) * sxn + base_h + rd, zeros)
+        i += 1
+
+
+def _zero_varlen_slack(x: torch.Tensor, cu_in: torch.Tensor, seqused: torch.Tensor) -> None:
+    B = seqused.shape[0]
+    if B == 0 or x.shape[0] == 0:
+        return
+    H, D = x.shape[1], x.shape[2]
+    _zero_varlen_slack_kernel[(B, H)](x, cu_in, seqused, x.stride(0), x.stride(1), D=D, num_warps=4)
+
+
 class _DMAttnVarlen(torch.autograd.Function):
 
     @staticmethod
-    def forward(ctx, q, k, v, cu, actual, cu_sq, total_padded_sq, causal, mode):
+    def forward(
+        ctx, q, k, v, cu, actual, cu_sq, total_padded_sq, causal, mode,
+        cu_src=None, total_padded=None, cu_slack=None, seqused_slack=None,
+    ):
         with torch.cuda.device(q.device):
-            return _DMAttnVarlen._forward(ctx, q, k, v, cu, actual, cu_sq, total_padded_sq, causal, mode)
+            return _DMAttnVarlen._forward(
+                ctx, q, k, v, cu, actual, cu_sq, total_padded_sq, causal, mode,
+                cu_src, total_padded, cu_slack, seqused_slack,
+            )
 
     @staticmethod
     @torch.autograd.function.once_differentiable
@@ -880,16 +979,20 @@ class _DMAttnVarlen(torch.autograd.Function):
             return _DMAttnVarlen._backward(ctx, dO)
 
     @staticmethod
-    def _forward(ctx, q, k, v, cu, actual, cu_sq, total_padded_sq, causal, mode):
+    def _forward(
+        ctx, q, k, v, cu, actual, cu_sq, total_padded_sq, causal, mode,
+        cu_src, total_padded, cu_slack, seqused_slack,
+    ):
         from .attn import _ops_gt, _refuse_bf16dp
         from .core import _check_hd
-        T, H, D = q.shape
+        T_src, H, D = q.shape
         Hk = k.shape[1]
         B = actual.shape[0]
-        if T == 0 or B == 0:
+        T_pad = T_src if total_padded is None else int(total_padded)
+        if T_src == 0 or T_pad == 0 or B == 0:
             O = torch.zeros_like(q)
             ctx.empty = True
-            ctx.dims = (T, H, Hk, D, B)
+            ctx.dims = (T_src, T_pad, H, Hk, D, B)
             return O
         ops = _ops_gt()
         _refuse_bf16dp(ops)
@@ -897,20 +1000,40 @@ class _DMAttnVarlen(torch.autograd.Function):
         sm = D ** -0.5
         Q8, Q8s, K8, K8s, V8, V8s, kTt, Qt = quant_qkv_varlen(
             q, k, v, cu, actual, want_qt=True, blocks=_blocks(D),
+            cu_seqlens_src=cu_src, total_padded=T_pad,
         )
-        q8_v = Q8.view(1, H, T, D).permute(0, 2, 1, 3)
-        k8_v = K8.view(1, Hk, T, D).permute(0, 2, 1, 3)
-        v8_v = V8.view(1, Hk, T, D).permute(0, 2, 1, 3)
-        O, Lse = ops.fwd_fp8_varlen(
-            q8_v, k8_v, v8_v,
-            Q8s.view(1, H, -1), K8s.view(1, Hk, -1), V8s.view(1, Hk, -1),
-            cu, actual, sm, causal,
-        )
+        q8_v = Q8.view(1, H, T_pad, D).permute(0, 2, 1, 3)
+        k8_v = K8.view(1, Hk, T_pad, D).permute(0, 2, 1, 3)
+        v8_v = V8.view(1, Hk, T_pad, D).permute(0, 2, 1, 3)
+        if cu_src is not None:
+            O, Lse = ops.fwd_fp8_varlen(
+                q8_v, k8_v, v8_v,
+                Q8s.view(1, H, -1), K8s.view(1, Hk, -1), V8s.view(1, Hk, -1),
+                cu, actual, sm, causal, cu_src, T_src,
+            )
+        else:
+            O, Lse = ops.fwd_fp8_varlen(
+                q8_v, k8_v, v8_v,
+                Q8s.view(1, H, -1), K8s.view(1, Hk, -1), V8s.view(1, Hk, -1),
+                cu, actual, sm, causal,
+            )
         O = O.squeeze(0)
         Lse = Lse.squeeze(0)
+        has_slack = cu_slack is not None and seqused_slack is not None
+        if has_slack:
+            _zero_varlen_slack(O, cu_slack, seqused_slack)
         ctx.empty = False
-        ctx.save_for_backward(Q8, Q8s, K8, K8s, V8, V8s, kTt, Qt, O, Lse, cu, actual, cu_sq)
-        ctx.dims = (T, H, Hk, D, B)
+        ctx.has_cu_src = cu_src is not None
+        ctx.has_slack = has_slack
+        o_save = O if mode != "matched" else torch.empty(0, device=q.device, dtype=q.dtype)
+        cu_src_save = cu_src if cu_src is not None else cu
+        cu_slack_save = cu_slack if has_slack else cu
+        seq_slack_save = seqused_slack if has_slack else actual
+        ctx.save_for_backward(
+            Q8, Q8s, K8, K8s, V8, V8s, kTt, Qt, o_save, Lse,
+            cu, actual, cu_sq, cu_src_save, cu_slack_save, seq_slack_save,
+        )
+        ctx.dims = (T_src, T_pad, H, Hk, D, B)
         ctx.total_padded_sq = total_padded_sq
         ctx.causal = causal
         ctx.mode = mode
@@ -920,14 +1043,16 @@ class _DMAttnVarlen(torch.autograd.Function):
     def _backward(ctx, dO):
         from .attn import _ops_gt
         from .split import _bwd_heads_per_call, _bwd_varlen_by_head_groups
-        T, H, Hk, D, B = ctx.dims
+        T_src, T_pad, H, Hk, D, B = ctx.dims
         if ctx.empty:
-            dq = torch.zeros((T, H, D), device=dO.device, dtype=dO.dtype)
-            dk = torch.zeros((T, Hk, D), device=dO.device, dtype=dO.dtype)
-            dv = torch.zeros((T, Hk, D), device=dO.device, dtype=dO.dtype)
-            return (dq, dk, dv, None, None, None, None, None, None)
+            dq = torch.zeros((T_src, H, D), device=dO.device, dtype=dO.dtype)
+            dk = torch.zeros((T_src, Hk, D), device=dO.device, dtype=dO.dtype)
+            dv = torch.zeros((T_src, Hk, D), device=dO.device, dtype=dO.dtype)
+            return (dq, dk, dv, None, None, None, None, None, None, None, None, None, None)
 
-        Q8, Q8s, K8, K8s, V8, V8s, kTt, Qt, O, Lse, cu, actual, cu_sq = ctx.saved_tensors
+        (Q8, Q8s, K8, K8s, V8, V8s, kTt, Qt, O, Lse,
+         cu, actual, cu_sq, cu_src_save, cu_slack_save, seq_slack_save) = ctx.saved_tensors
+        cu_src = cu_src_save if ctx.has_cu_src else None
         ops = _ops_gt()
         sm = D ** -0.5
         if dO.stride(-1) != 1:
@@ -936,12 +1061,17 @@ class _DMAttnVarlen(torch.autograd.Function):
         dO8, dO8s, Dlt, dOt = doq_varlen(
             dO, O if want_delta else None, cu, actual,
             blk=_blocks(D)[0], want_delta=want_delta, want_twin=True,
+            cu_seqlens_src=cu_src, total_padded=T_pad,
         )
         total_padded_sq = ctx.total_padded_sq
         if total_padded_sq is None:
             total_padded_sq = int(cu_sq[-1].item())
         n_rep = H // Hk
-        hp = _bwd_heads_per_call(B, H, Hk, n_rep, T, cu_padded_sq=cu_sq, total_padded_sq=total_padded_sq)
+        hp = _bwd_heads_per_call(
+            B, H, Hk, n_rep, T_pad,
+            cu_padded_sq=cu_sq, total_padded_sq=total_padded_sq,
+            causal=ctx.causal, total_padded=T_pad, head_dim=D,
+        )
         per_group_delta = ctx.mode == "matched" and hp < H
 
         dO8_v = dO8.permute(1, 0, 2)
@@ -961,26 +1091,271 @@ class _DMAttnVarlen(torch.autograd.Function):
             kTt, Qt, dOt, Q8s, K8s, V8s, dO8s,
         )
         if hp >= H:
-            dq, dk, dv = ops.bwd_fp8_t_varlen(
-                *bwd_args, cu, actual, cu_sq, total_padded_sq, sm, ctx.causal,
-            )
+            if cu_src is not None:
+                dq, dk, dv = ops.bwd_fp8_t_varlen(
+                    *bwd_args, cu, actual, cu_sq, total_padded_sq, sm, ctx.causal,
+                    cu_src, T_src,
+                )
+            else:
+                dq, dk, dv = ops.bwd_fp8_t_varlen(
+                    *bwd_args, cu, actual, cu_sq, total_padded_sq, sm, ctx.causal,
+                )
+            if Hk < H:
+                dk = dk.reshape(T_src, Hk, n_rep, D).sum(2)
+                dv = dv.reshape(T_src, Hk, n_rep, D).sum(2)
         else:
             dq, dk, dv = _bwd_varlen_by_head_groups(
                 ops, bwd_args, cu, actual, cu_sq, total_padded_sq, sm,
-                H, Hk, n_rep, T, D, hp, matched_delta=per_group_delta, causal=ctx.causal,
+                H, Hk, n_rep, T_pad, D, hp, matched_delta=per_group_delta, causal=ctx.causal,
+                cu_out=cu_src, total_out=T_src, fold_gqa=True,
             )
-        if Hk < H:
-            dk = dk.reshape(T, Hk, n_rep, D).sum(2)
-            dv = dv.reshape(T, Hk, n_rep, D).sum(2)
-        return (dq, dk, dv, None, None, None, None, None, None)
+        if ctx.has_slack:
+            _zero_varlen_slack(dq, cu_slack_save, seq_slack_save)
+            _zero_varlen_slack(dk, cu_slack_save, seq_slack_save)
+            _zero_varlen_slack(dv, cu_slack_save, seq_slack_save)
+        return (dq, dk, dv, None, None, None, None, None, None, None, None, None, None)
+
+
+def make_varlen_plan(
+    cu_seqlens: torch.Tensor,
+    head_dim: int = 128,
+    sort_lpt: bool = True,
+    seqused: torch.Tensor | None = None,
+) -> dict:
+    """Build reusable internal block-aligned metadata from FlashAttention cu_seqlens [B + 1]
+    (and optional FA3 seqused [B]).
+
+    Call once per batch and pass `plan=...` across all layers in a Transformer forward/backward
+    for zero per-layer D2H sync (100% CUDA-Graph compatible) and cross-sequence LPT scheduling."""
+    if not isinstance(cu_seqlens, torch.Tensor) or cu_seqlens.dtype != torch.int32 or cu_seqlens.dim() != 1:
+        raise TypeError("delta_matching: cu_seqlens must be a 1-D int32 tensor of length B + 1")
+    if cu_seqlens.numel() < 1:
+        raise ValueError("delta_matching: cu_seqlens must have length >= 1")
+    cu_in = cu_seqlens.contiguous()
+    B = cu_in.numel() - 1
+    align = varlen_align(head_dim)
+    dev = cu_in.device
+    if seqused is not None:
+        if not isinstance(seqused, torch.Tensor) or seqused.dtype != torch.int32 or seqused.dim() != 1:
+            raise TypeError("delta_matching: seqused must be a 1-D int32 tensor of length B")
+        if seqused.numel() != B:
+            raise ValueError(f"delta_matching: seqused length ({seqused.numel()}) must match batch size ({B})")
+        if seqused.device != dev:
+            raise ValueError("delta_matching: seqused must be on the same device as cu_seqlens")
+        seqused_in = seqused.contiguous()
+    else:
+        seqused_in = None
+
+    if B == 0:
+        cu_pad = torch.zeros((1,), device=dev, dtype=torch.int32)
+        actual = torch.zeros((0,), device=dev, dtype=torch.int32)
+        cu_src = torch.zeros((0,), device=dev, dtype=torch.int32)
+        cu_sq = torch.zeros((1,), device=dev, dtype=torch.int64)
+        return {
+            "cu_seqlens_padded": cu_pad,
+            "seqlens_actual": actual,
+            "cu_seqlens_src": cu_src,
+            "cu_padded_sq": cu_sq,
+            "total_padded": 0,
+            "total_padded_sq": 0,
+            "total_valid": 0,
+            "cu_seqlens_in": cu_in,
+            "seqused_in": seqused_in,
+            "align": align,
+            "head_dim": head_dim,
+        }
+    seqlens = seqused_in if seqused_in is not None else (cu_in[1:] - cu_in[:-1])
+    starts = cu_in[:-1]
+    if sort_lpt and B > 1:
+        order = torch.argsort(seqlens, descending=True)
+        actual = seqlens.index_select(0, order).contiguous()
+        cu_src = starts.index_select(0, order).contiguous()
+    else:
+        actual = seqlens.contiguous()
+        cu_src = starts.contiguous()
+    padded = ((actual.to(torch.int64) + (align - 1)) // align) * align
+    cu_i64 = torch.cumsum(padded, dim=0)
+    sq_i64 = torch.cumsum(padded * padded, dim=0)
+    cu_pad = torch.zeros((B + 1,), device=dev, dtype=torch.int32)
+    cu_sq = torch.zeros((B + 1,), device=dev, dtype=torch.int64)
+    cu_pad[1:] = cu_i64.to(torch.int32)
+    cu_sq[1:] = sq_i64
+    if seqused_in is not None:
+        totals = torch.stack((cu_i64[-1], sq_i64[-1], seqlens.to(torch.int64).sum())).tolist()
+        total_valid = int(totals[2])
+    else:
+        totals = torch.stack((cu_i64[-1], sq_i64[-1])).tolist()
+        total_valid = -1
+    total_padded = int(totals[0])
+    total_padded_sq = int(totals[1])
+    if total_padded > 0x7FFFFFFF:
+        raise OverflowError("delta_matching: total padded tokens exceed int32 range")
+    return {
+        "cu_seqlens_padded": cu_pad,
+        "seqlens_actual": actual,
+        "cu_seqlens_src": cu_src,
+        "cu_padded_sq": cu_sq,
+        "total_padded": total_padded,
+        "total_padded_sq": total_padded_sq,
+        "total_valid": total_valid,
+        "cu_seqlens_in": cu_in,
+        "seqused_in": seqused_in,
+        "align": align,
+        "head_dim": head_dim,
+    }
+
+
+make_unpadded_varlen_plan = make_varlen_plan
+
+
+def _check_self_attn_pair(name_q, val_q, name_k, val_k):
+    if val_k is None or val_k is val_q:
+        return
+    if isinstance(val_q, torch.Tensor) and isinstance(val_k, torch.Tensor):
+        if val_q.shape != val_k.shape or val_q.dtype != val_k.dtype or val_q.device != val_k.device:
+            raise NotImplementedError(f"delta_matching: varlen self-attention requires {name_q} == {name_k}")
+        if not torch.cuda.is_current_stream_capturing() and not torch.equal(val_q, val_k):
+            raise NotImplementedError(f"delta_matching: varlen self-attention requires {name_q} == {name_k}")
+    else:
+        if int(val_q) != int(val_k):
+            raise NotImplementedError(f"delta_matching: varlen self-attention requires {name_q} == {name_k}")
 
 
 def dm_attn_varlen_func(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    cu_seqlens_q: torch.Tensor,
+    cu_seqlens_k: torch.Tensor | None = None,
+    max_seqlen_q: int | None = None,
+    max_seqlen_k: int | None = None,
+    seqused_q: torch.Tensor | None = None,
+    seqused_k: torch.Tensor | None = None,
+    softmax_scale: float | None = None,
+    causal: bool = False,
+    mode: str = "matched",
+    sort_lpt: bool = True,
+    plan: dict | None = None,
+):
+    """FlashAttention-aligned varlen FP8 attention on Hopper SM90.
+
+    Accepts standard FlashAttention-2 / FlashAttention-3 unpadded 3-D tensors:
+      q: (total_q, nheads, headdim) bf16 CUDA
+      k, v: (total_k, nheads_k, headdim) bf16 CUDA (self-attention: total_k == total_q, nheads % nheads_k == 0)
+      cu_seqlens_q: int32 [B + 1], cumulative token offsets
+      cu_seqlens_k: optional int32 [B + 1] (defaults to cu_seqlens_q; must equal cu_seqlens_q)
+      max_seqlen_q, max_seqlen_k: optional int (accepted for FlashAttention parity; must match if both given)
+      seqused_q, seqused_k: optional int32 [B] (FA3 valid token lengths per sequence; must match if given)
+      softmax_scale: optional float (must be headdim ** -0.5 if given)
+      causal: bool (default False, matching FlashAttention)
+      mode: "matched" (in-kernel matched delta, default) or "stale" (rowsum(dO * O))
+      sort_lpt: internally schedule sequences longest-first (zero copy, output order preserved)
+      plan: optional dict from make_varlen_plan(cu_seqlens_q, D, seqused=seqused_q) reused across layers
+            for zero D2H sync (CUDA-Graph safe)
+    Returns:
+      O: (total_q, nheads, headdim) bf16 CUDA (gradients dq, dk, dv match input shapes directly).
+    """
+    if not all(isinstance(t, torch.Tensor) for t in (q, k, v)):
+        raise TypeError("delta_matching: q, k, v must be torch tensors")
+    if q.dim() != 3 or k.dim() != 3 or v.dim() != 3:
+        raise ValueError(f"delta_matching: q, k, v must be 3-D (TotalTokens, H, D) (got {q.dim()}-D, {k.dim()}-D, {v.dim()}-D)")
+    if not (q.is_cuda and k.is_cuda and v.is_cuda):
+        raise ValueError("delta_matching: q, k, v must be CUDA tensors")
+    if not (q.device == k.device == v.device):
+        raise ValueError("delta_matching: q, k, v must be on one device")
+    if not (q.dtype == k.dtype == v.dtype == torch.bfloat16):
+        raise TypeError(f"delta_matching: q, k, v must be torch.bfloat16 (got {q.dtype}, {k.dtype}, {v.dtype})")
+    if mode not in ("matched", "stale"):
+        raise ValueError(f"delta_matching: mode must be 'matched' or 'stale' (got {mode!r})")
+    T_src, H, D = q.shape
+    Hk = k.shape[1]
+    if k.shape != (T_src, Hk, D) or v.shape != (T_src, Hk, D):
+        raise ValueError(f"delta_matching: k/v must be (T, Hk, D) matching q (q {tuple(q.shape)}, k {tuple(k.shape)}, v {tuple(v.shape)})")
+    if H <= 0 or Hk <= 0 or H % Hk != 0:
+        raise ValueError(f"delta_matching: nheads ({H}) must be a positive multiple of nheads_k ({Hk})")
+    varlen_align(D)
+    if softmax_scale is not None and abs(float(softmax_scale) - D ** -0.5) > 1e-12:
+        raise NotImplementedError(
+            f"delta_matching: softmax_scale is fixed at head_dim ** -0.5 = {D ** -0.5!r}; got {softmax_scale!r}"
+        )
+    major, minor = torch.cuda.get_device_capability(q.device)
+    if (major, minor) != (9, 0):
+        raise ValueError(f"delta_matching: needs a Hopper GPU (sm90); {q.device} is sm{major}{minor}")
+    _check_self_attn_pair("cu_seqlens_q", cu_seqlens_q, "cu_seqlens_k", cu_seqlens_k)
+    if max_seqlen_q is not None and max_seqlen_k is not None:
+        _check_self_attn_pair("max_seqlen_q", max_seqlen_q, "max_seqlen_k", max_seqlen_k)
+    if (seqused_q is None) != (seqused_k is None):
+        raise NotImplementedError("delta_matching: seqused_q and seqused_k must both be set or both be None")
+    if seqused_q is not None:
+        _check_self_attn_pair("seqused_q", seqused_q, "seqused_k", seqused_k)
+    if plan is None:
+        if cu_seqlens_q.device != q.device:
+            raise ValueError("delta_matching: cu_seqlens_q must be on the same device as inputs")
+        plan = make_varlen_plan(cu_seqlens_q, head_dim=D, sort_lpt=sort_lpt, seqused=seqused_q)
+    else:
+        if plan["align"] != varlen_align(D):
+            raise ValueError(f"delta_matching: plan align ({plan['align']}) does not match D={D}")
+    has_slack = plan["seqused_in"] is not None and (0 <= plan["total_valid"] < T_src)
+    return _DMAttnVarlen.apply(
+        q, k, v,
+        plan["cu_seqlens_padded"],
+        plan["seqlens_actual"],
+        plan["cu_padded_sq"],
+        plan["total_padded_sq"],
+        bool(causal),
+        mode,
+        plan["cu_seqlens_src"],
+        plan["total_padded"],
+        plan["cu_seqlens_in"] if has_slack else None,
+        plan["seqused_in"] if has_slack else None,
+    )
+
+
+def dm_attn_varlen_unpadded_func(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    causal: bool = True,
+    softmax_scale: float | None = None,
+    mode: str = "matched",
+    sort_lpt: bool = True,
+    plan: dict | None = None,
+):
+    """Alias for dm_attn_varlen_func (with causal=True default)."""
+    return dm_attn_varlen_func(
+        q, k, v, cu_seqlens,
+        causal=causal, softmax_scale=softmax_scale, mode=mode, sort_lpt=sort_lpt, plan=plan,
+    )
+
+
+def dm_attn_varlen_backward(
+    q, k, v, dout, cu_seqlens_q, cu_seqlens_k=None, max_seqlen_q=None, max_seqlen_k=None,
+    seqused_q=None, seqused_k=None, softmax_scale=None, causal=False, mode="matched",
+    sort_lpt=True, plan=None,
+):
+    """Run SM90 FlashAttention-aligned varlen forward + backward and return (dq, dk, dv)."""
+    with torch.enable_grad():
+        qr = q.detach().requires_grad_(True)
+        kr = k.detach().requires_grad_(True)
+        vr = v.detach().requires_grad_(True)
+        out = dm_attn_varlen_func(
+            qr, kr, vr, cu_seqlens_q, cu_seqlens_k=cu_seqlens_k,
+            max_seqlen_q=max_seqlen_q, max_seqlen_k=max_seqlen_k,
+            seqused_q=seqused_q, seqused_k=seqused_k,
+            softmax_scale=softmax_scale, causal=causal, mode=mode,
+            sort_lpt=sort_lpt, plan=plan,
+        )
+        dq, dk, dv = torch.autograd.grad(out, (qr, kr, vr), grad_outputs=dout, allow_unused=False)
+    return dq, dk, dv
+
+
+def dm_attn_varlen_packed_func(
     q, k, v, cu_seqlens_padded, seqlens_actual,
     cu_padded_sq=None, causal=True, softmax_scale=None, mode="matched",
     total_padded_sq: int | None = None,
 ):
-    """Block-aligned packed FP8 attention on Hopper SM90 with sequence-local length and causal masks.
+    """Low-level Route-A pre-padded (ALIGN=128) varlen FP8 attention on Hopper SM90.
 
     Inputs:
       q: (TotalPaddedTokens, H, D) bf16 CUDA
@@ -1015,17 +1390,17 @@ def dm_attn_varlen_func(
     return _DMAttnVarlen.apply(q, k, v, cu, actual, cu_sq, total_padded_sq, bool(causal), mode)
 
 
-def dm_attn_varlen_backward(
+def dm_attn_varlen_packed_backward(
     q, k, v, dout, cu_seqlens_padded, seqlens_actual,
     cu_padded_sq=None, causal=True, softmax_scale=None, mode="matched",
     total_padded_sq: int | None = None,
 ):
-    """Run SM90 varlen forward + backward and return (dq, dk, dv)."""
+    """Run SM90 Route-A pre-padded varlen forward + backward and return (dq, dk, dv)."""
     with torch.enable_grad():
         qr = q.detach().requires_grad_(True)
         kr = k.detach().requires_grad_(True)
         vr = v.detach().requires_grad_(True)
-        out = dm_attn_varlen_func(
+        out = dm_attn_varlen_packed_func(
             qr, kr, vr, cu_seqlens_padded, seqlens_actual,
             cu_padded_sq=cu_padded_sq, causal=causal, softmax_scale=softmax_scale,
             mode=mode, total_padded_sq=total_padded_sq,

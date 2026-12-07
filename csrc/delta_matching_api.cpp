@@ -194,7 +194,9 @@ std::tuple<at::Tensor, at::Tensor> fwd_fp8_core(
     bool is_causal,
     c10::optional<at::Tensor> const& vt8 = c10::nullopt,   // ## VT: optional V twin (b, h_k, d, s_k) e4m3, see twins.py vtwin
     at::Tensor cu_seqlens_padded = at::Tensor(),
-    at::Tensor seqlens_actual = at::Tensor()
+    at::Tensor seqlens_actual = at::Tensor(),
+    c10::optional<at::Tensor> const& cu_seqlens_out = c10::nullopt,
+    int64_t total_out = -1
 ) {
     c10::cuda::CUDAGuard device_guard(q8.device());
     dm_check_inputs("fwd", q8, {k8, v8, q8s, k8s, v8s});
@@ -242,9 +244,21 @@ std::tuple<at::Tensor, at::Tensor> fwd_fp8_core(
     TORCH_CHECK(k8s.size(0) == batch_size && k8s.size(1) == num_heads_k && k8s.size(2) == seqlen_k / rk, "delta_matching: k8s must be (b, h_k, s_k/", rk, ")");
     TORCH_CHECK(v8s.size(0) == batch_size && v8s.size(1) == num_heads_k && v8s.size(2) == seqlen_k / rk, "delta_matching: v8s must be (b, h_k, s_k/", rk, ")");
     auto opts = q8.options();
-    at::Tensor o = torch::empty({batch_size, seqlen_q, num_heads, head_size}, opts.dtype(at::kBFloat16));
+    bool const unpadded_out = is_varlen && cu_seqlens_out.has_value() && cu_seqlens_out->defined();
+    int const num_seqs = is_varlen ? static_cast<int>(seqlens_actual.numel()) : batch_size;
+    int64_t out_seqlen = seqlen_q;
+    if (unpadded_out) {
+        at::Tensor const& cu_o = *cu_seqlens_out;
+        TORCH_CHECK(cu_o.dim() == 1 && cu_o.scalar_type() == at::kInt && cu_o.is_cuda() &&
+                    cu_o.device() == q8.device() && cu_o.is_contiguous() && cu_o.numel() >= num_seqs,
+                    "delta_matching fwd varlen: cu_seqlens_out must be contiguous 1-D int32 CUDA tensor of len >= num_seqs");
+        TORCH_CHECK(total_out >= 0 && total_out <= INT32_MAX,
+                    "delta_matching fwd varlen: total_out must be in [0, INT32_MAX]");
+        out_seqlen = total_out;
+    }
+    at::Tensor o = torch::empty({batch_size, out_seqlen, num_heads, head_size}, opts.dtype(at::kBFloat16));
     at::Tensor lse = torch::empty({batch_size, num_heads, seqlen_q}, opts.dtype(at::kFloat));
-    if (is_varlen && (seqlen_q == 0 || seqlens_actual.numel() == 0)) {
+    if (is_varlen && (seqlen_q == 0 || num_seqs == 0 || out_seqlen == 0)) {
         return {o.zero_(), lse.zero_()};
     }
     at::Tensor tile_count_sem = torch::zeros({1}, opts.dtype(at::kInt));
@@ -283,10 +297,12 @@ std::tuple<at::Tensor, at::Tensor> fwd_fp8_core(
     params.v8s_ptr = v8s.data_ptr<float>();
     params.nblk_q = q8s.size(2);
     params.nblk_k = k8s.size(2);
-    params.num_seqs = is_varlen ? static_cast<int>(seqlens_actual.numel()) : batch_size;
+    params.num_seqs = num_seqs;
     params.is_varlen = is_varlen;
     params.cu_seqlens_padded = is_varlen ? cu_seqlens_padded.data_ptr<int>() : nullptr;
     params.seqlens_actual = is_varlen ? seqlens_actual.data_ptr<int>() : nullptr;
+    params.cu_seqlens_out = unpadded_out ? cu_seqlens_out->data_ptr<int>() : nullptr;
+    params.total_out = static_cast<int>(out_seqlen);
 
     bool const use_vt = vt8.has_value() && vt8->defined();
     if (use_vt) {   // ## VT: the forward TMA-loads the pre-transposed V twin instead of transposing V in smem
@@ -353,10 +369,12 @@ std::tuple<at::Tensor, at::Tensor> fwd_fp8(
 std::tuple<at::Tensor, at::Tensor> fwd_fp8_varlen(
     at::Tensor q8, at::Tensor k8, at::Tensor v8, at::Tensor q8s, at::Tensor k8s, at::Tensor v8s,
     at::Tensor cu_seqlens_padded, at::Tensor seqlens_actual,
-    double softmax_scale, bool is_causal
+    double softmax_scale, bool is_causal,
+    c10::optional<at::Tensor> cu_seqlens_out, int64_t total_out
 ) {
     return fwd_fp8_core(q8, k8, v8, q8s, k8s, v8s, softmax_scale, is_causal,
-                        c10::nullopt, cu_seqlens_padded, seqlens_actual);
+                        c10::nullopt, cu_seqlens_padded, seqlens_actual,
+                        cu_seqlens_out, total_out);
 }
 
 // ## FQ8-V10 (SPLIT): the 7/7-fp8 d256 backward.  Pass 1 (column-parallel):
@@ -1185,7 +1203,9 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> bwd_fp8_varlen_core(
     double softmax_scale,
     bool is_causal,
     float* dbg_rows_ptr,
-    float* dbg_rowsabs_ptr
+    float* dbg_rowsabs_ptr,
+    c10::optional<at::Tensor> const& cu_seqlens_out = c10::nullopt,
+    int64_t total_out = -1
 ) {
     c10::cuda::CUDAGuard device_guard(q8.device());
     dm_check_inputs("bwd_varlen", q8, {dout8, k8, v8, lse, delta, kt8, qt8, dot8, q8s, k8s, v8s, do8s,
@@ -1241,15 +1261,34 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> bwd_fp8_varlen_core(
 
     auto opts = q8.options();
     auto out_opts = opts.dtype(at::kBFloat16);
-    at::Tensor dq = torch::empty({total_padded, num_heads, head_size}, out_opts);
-    // Pad n-blocks are not launched; skip tiles write valid keys only. Keep host-zero dk/dv.
-    at::Tensor dk = torch::zeros({total_padded, num_heads, head_size}, out_opts);
-    at::Tensor dv = torch::zeros({total_padded, num_heads, head_size}, out_opts);
-    if (total_padded == 0 || num_seqs == 0 || total_padded_sq == 0) {
-        return {dq.zero_(), dk, dv};
+    bool const unpadded_out = cu_seqlens_out.has_value() && cu_seqlens_out->defined();
+    int64_t out_seqlen = total_padded;
+    if (unpadded_out) {
+        at::Tensor const& cu_o = *cu_seqlens_out;
+        TORCH_CHECK(cu_o.dim() == 1 && cu_o.scalar_type() == at::kInt && cu_o.is_cuda() &&
+                    cu_o.device() == q8.device() && cu_o.is_contiguous() && cu_o.numel() >= num_seqs,
+                    "delta_matching bwd_varlen: cu_seqlens_out must be contiguous 1-D int32 CUDA tensor of len >= num_seqs");
+        TORCH_CHECK(total_out >= 0 && total_out <= INT32_MAX,
+                    "delta_matching bwd_varlen: total_out must be in [0, INT32_MAX]");
+        out_seqlen = total_out;
+    }
+    at::Tensor dq = torch::empty({out_seqlen, num_heads, head_size}, out_opts);
+    // Unpadded output has no pad slots and every valid self-attention key has >= 1 query,
+    // so Pass 1 overwrites 100% of dk/dv without needing host memset. Packed output keeps
+    // zeroed pad slots for caller parity.
+    at::Tensor dk = unpadded_out
+        ? torch::empty({out_seqlen, num_heads, head_size}, out_opts)
+        : torch::zeros({out_seqlen, num_heads, head_size}, out_opts);
+    at::Tensor dv = unpadded_out
+        ? torch::empty({out_seqlen, num_heads, head_size}, out_opts)
+        : torch::zeros({out_seqlen, num_heads, head_size}, out_opts);
+    if (total_padded == 0 || num_seqs == 0 || total_padded_sq == 0 || out_seqlen == 0) {
+        return {dq.zero_(), dk.zero_(), dv.zero_()};
     }
 
-    int64_t const total_tiles_per_head = total_padded_sq / (int64_t(64) * kbn);
+    int64_t const total_tiles_per_head = is_causal
+        ? (total_padded_sq / (int64_t(2) * 64 * kbn) + int64_t(total_padded) / 128)
+        : (total_padded_sq / (int64_t(64) * kbn));
     int64_t const total_tiles = int64_t(num_heads) * total_tiles_per_head;
     TORCH_CHECK(total_tiles <= INT32_MAX, "delta_matching bwd_varlen: total dS8 tiles exceed int32 limit");
     at::Tensor ds8 = torch::empty({total_tiles, 64, kbn}, opts);
@@ -1293,6 +1332,8 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> bwd_fp8_varlen_core(
     params.seqused_k = seqlens_actual.data_ptr<int>();
     params.cu_seqlens_padded = cu_seqlens_padded.data_ptr<int>();
     params.seqlens_actual = seqlens_actual.data_ptr<int>();
+    params.cu_seqlens_out = unpadded_out ? cu_seqlens_out->data_ptr<int>() : nullptr;
+    params.total_out = static_cast<int>(out_seqlen);
     params.cu_padded_sq = cu_padded_sq.data_ptr<int64_t>();
     params.total_padded_sq = total_padded_sq;
     params.num_seqs = num_seqs;
@@ -1328,12 +1369,13 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> bwd_fp8_t_varlen(
     at::Tensor q8s, at::Tensor k8s, at::Tensor v8s, at::Tensor do8s,
     at::Tensor cu_seqlens_padded, at::Tensor seqlens_actual,
     at::Tensor cu_padded_sq, int64_t total_padded_sq,
-    double softmax_scale, bool is_causal
+    double softmax_scale, bool is_causal,
+    c10::optional<at::Tensor> cu_seqlens_out, int64_t total_out
 ) {
     return bwd_fp8_varlen_core(dout8, q8, k8, v8, lse, delta, kt8, qt8, dot8,
                                q8s, k8s, v8s, do8s, cu_seqlens_padded, seqlens_actual,
                                cu_padded_sq, total_padded_sq, softmax_scale, is_causal,
-                               nullptr, nullptr);
+                               nullptr, nullptr, cu_seqlens_out, total_out);
 }
 
 template <bool CpD256 = false>
@@ -1423,7 +1465,8 @@ TORCH_LIBRARY(delta_matching, m) {
     m.def("fwd_fp8(Tensor q8, Tensor k8, Tensor v8, Tensor q8s, Tensor k8s, Tensor v8s,"
           " float softmax_scale, bool is_causal, Tensor? vt8=None) -> (Tensor, Tensor)");
     m.def("fwd_fp8_varlen(Tensor q8, Tensor k8, Tensor v8, Tensor q8s, Tensor k8s, Tensor v8s,"
-          " Tensor cu_seqlens_padded, Tensor seqlens_actual, float softmax_scale, bool is_causal) -> (Tensor, Tensor)");
+          " Tensor cu_seqlens_padded, Tensor seqlens_actual, float softmax_scale, bool is_causal,"
+          " Tensor? cu_seqlens_out=None, int total_out=-1) -> (Tensor, Tensor)");
     m.def("bwd_fp8(Tensor dout8, Tensor q8, Tensor k8, Tensor v8, Tensor lse, Tensor delta,"
           " Tensor kt8, Tensor q8s, Tensor k8s, Tensor v8s, Tensor do8s,"
           " float softmax_scale, bool is_causal) -> (Tensor, Tensor, Tensor)");
@@ -1445,7 +1488,8 @@ TORCH_LIBRARY(delta_matching, m) {
     m.def("bwd_fp8_t_varlen(Tensor dout8, Tensor q8, Tensor k8, Tensor v8, Tensor lse, Tensor delta,"
           " Tensor kt8, Tensor qt8, Tensor dot8, Tensor q8s, Tensor k8s, Tensor v8s, Tensor do8s,"
           " Tensor cu_seqlens_padded, Tensor seqlens_actual, Tensor cu_padded_sq, int total_padded_sq,"
-          " float softmax_scale, bool is_causal) -> (Tensor, Tensor, Tensor)");
+          " float softmax_scale, bool is_causal,"
+          " Tensor? cu_seqlens_out=None, int total_out=-1) -> (Tensor, Tensor, Tensor)");
     m.def("bwd_fp8_panel_cp_d256(Tensor dout8, Tensor q8, Tensor k8, Tensor v8, Tensor lse, Tensor delta,"
           " Tensor qt8, Tensor dot8, Tensor q8s, Tensor k8s, Tensor v8s, Tensor do8s, float softmax_scale,"
           " bool is_causal, int query_panel_rows, int key_panel_rows) -> (Tensor, Tensor, Tensor)");

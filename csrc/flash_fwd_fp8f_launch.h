@@ -129,20 +129,42 @@ void run_flash_fwd_fp8f_impl(Flash_fwd_fp8_params &params, cudaStream_t stream) 
         params.is_varlen ? params.seqlens_actual : nullptr,     // seqused
         nullptr, nullptr            // leftpad_k, seqlens_rotary
     };
-    typename CollectiveEpilogue::Arguments epilogue_args {
-        static_cast<ElementOut*>(params.o_ptr),
-        {seqlen_q, params.dv, params.h, Varlen ? 1 : params.b, 1},  // shape_O
-        {params.o_row_stride, _1{}, params.o_head_stride, Varlen ? 0 : params.o_batch_stride, 0},
-        nullptr,  // oaccum
-        {0, _1{}, 0, 0, 0},
-        static_cast<float*>(params.softmax_lse_ptr),
-        {_1{}, seqlen_q, Varlen ? 0 : params.h * seqlen_q, 0},  // stride_LSE
-        nullptr,
-        {_1{}, 0, 0, 0},
-        params.h_k,
-        Varlen ? params.cu_seqlens_padded : nullptr,
-        Varlen ? params.seqlens_actual : nullptr
-    };
+    int const seqlen_o_out = (Varlen && params.cu_seqlens_out != nullptr) ? params.total_out : seqlen_q;
+    typename CollectiveEpilogue::Arguments epilogue_args = [&] {
+        if constexpr (Varlen) {
+            return typename CollectiveEpilogue::Arguments {
+                static_cast<ElementOut*>(params.o_ptr),
+                {seqlen_o_out, params.dv, params.h, 1, 1},  // shape_O
+                {params.o_row_stride, _1{}, params.o_head_stride, 0, 0},
+                nullptr,  // oaccum
+                {0, _1{}, 0, 0, 0},
+                static_cast<float*>(params.softmax_lse_ptr),
+                {_1{}, seqlen_q, 0, 0},  // stride_LSE (always padded)
+                nullptr,
+                {_1{}, 0, 0, 0},
+                params.h_k,
+                params.cu_seqlens_padded,
+                params.seqlens_actual,
+                params.cu_seqlens_out,
+                seqlen_q
+            };
+        } else {
+            return typename CollectiveEpilogue::Arguments {
+                static_cast<ElementOut*>(params.o_ptr),
+                {seqlen_q, params.dv, params.h, params.b, 1},  // shape_O
+                {params.o_row_stride, _1{}, params.o_head_stride, params.o_batch_stride, 0},
+                nullptr,  // oaccum
+                {0, _1{}, 0, 0, 0},
+                static_cast<float*>(params.softmax_lse_ptr),
+                {_1{}, seqlen_q, params.h * seqlen_q, 0},  // stride_LSE
+                nullptr,
+                {_1{}, 0, 0, 0},
+                params.h_k,
+                nullptr,
+                nullptr
+            };
+        }
+    }();
 
     int num_blocks_m = cutlass::ceil_div(params.seqlen_q, get<0>(TileShape_MNK{}));
     num_blocks_m = cutlass::round_up(num_blocks_m, size<0>(ClusterShape{}));
@@ -169,13 +191,15 @@ void run_flash_fwd_fp8f_impl(Flash_fwd_fp8_params &params, cudaStream_t stream) 
         CHECK_CUDA(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size));
     }
     if constexpr (Varlen) {
-        // Pad slots the 192-row (D=128) tiles never own, and actual=0 padded windows.
+        // Zero pad LSE (and pad O only in packed mode; unpadded O has no pad slots).
         if (params.num_seqs > 0 && seqlen_q > 0) {
-            flash::dm_zero_varlen_pad_olse_kernel<<<params.num_seqs, 256, 0, stream>>>(
-                static_cast<cutlass::bfloat16_t*>(params.o_ptr),
+            cutlass::bfloat16_t* o_pad_ptr = (params.cu_seqlens_out != nullptr)
+                ? nullptr : static_cast<cutlass::bfloat16_t*>(params.o_ptr);
+            flash::dm_zero_varlen_pad_olse_kernel<<<dim3(params.num_seqs, params.h), 128, 0, stream>>>(
+                o_pad_ptr,
                 static_cast<float*>(params.softmax_lse_ptr),
                 params.cu_seqlens_padded, params.seqlens_actual,
-                params.h, params.dv, seqlen_q,
+                params.dv, seqlen_q,
                 params.o_row_stride, params.o_head_stride);
             { cudaError_t e_ = cudaGetLastError(); if (e_ != cudaSuccess) { fprintf(stderr, "[delta_matching fwd varlen] pad-zero: %s\n", cudaGetErrorString(e_)); exit(1); } }
         }

@@ -569,6 +569,7 @@ struct P2VarlenParams {
     int h, h_k, num_seqs;
     int const* cu_seqlens_padded;
     int const* seqlens_actual;
+    int const* cu_seqlens_out;
     int64_t const* cu_padded_sq;
     int64_t total_tiles_per_head;
     int nbm;
@@ -586,26 +587,32 @@ __global__ void __launch_bounds__(128, 1)
 fq8_dq_pass2_varlen_kernel(CUTE_GRID_CONSTANT P2VarlenParams const params) {
     extern __shared__ char smem_raw[];
     auto& shared = *reinterpret_cast<SharedStorageVarlen*>(smem_raw);
-    int const global_mb = params.nbm - 1 - int(blockIdx.x);   // longest-first (causal tail tiles first)
-    int const h_idx = blockIdx.y;
+    int const global_mb = int(blockIdx.x);   // x = mb (fastest: L2 reuse of Kt within head; seq-ascending LPT)
+    int const h_idx = int(blockIdx.y);
     int const tid = threadIdx.x;
 
     int const seq_idx = flash::dm_varlen_locate_seq(params.cu_seqlens_padded, params.num_seqs, global_mb * kBM);
     int const offset_seq = params.cu_seqlens_padded[seq_idx];
     int const padded_len = params.cu_seqlens_padded[seq_idx + 1] - offset_seq;
     int const actual_len = params.seqlens_actual[seq_idx];
-    int const mb = global_mb - offset_seq / kBM;
+    int const nbm_seq = padded_len / kBM;
+    int const local_fwd = global_mb - offset_seq / kBM;
+    int const mb = Is_causal ? (nbm_seq - 1 - local_fwd) : local_fwd;
+    bool const unpadded_out = (params.cu_seqlens_out != nullptr);
+    int const out_offset = unpadded_out ? params.cu_seqlens_out[seq_idx] : offset_seq;
 
     auto* dq_base = reinterpret_cast<cutlass::bfloat16_t*>(params.dq_ptr)
         + int64_t(h_idx) * params.dq_head_stride
-        + int64_t(offset_seq + mb * kBM) * params.dq_row_stride;
+        + int64_t(out_offset + mb * kBM) * params.dq_row_stride;
 
     if (mb * kBM >= actual_len) {
-        // Entirely padded m-block: ensure strict zeros and exit without touching TMA/workspace.
-        for (int idx = tid; idx < (kBM * kBD) / 2; idx += 128) {
-            int const m = idx / (kBD / 2);
-            int const d = (idx % (kBD / 2)) * 2;
-            *reinterpret_cast<uint32_t*>(dq_base + int64_t(m) * params.dq_row_stride + d) = 0u;
+        if (!unpadded_out) {
+            // Entirely padded m-block: ensure strict zeros and exit without touching TMA/workspace.
+            for (int idx = tid; idx < (kBM * kBD) / 2; idx += 128) {
+                int const m = idx / (kBD / 2);
+                int const d = (idx % (kBD / 2)) * 2;
+                *reinterpret_cast<uint32_t*>(dq_base + int64_t(m) * params.dq_row_stride + d) = 0u;
+            }
         }
         return;
     }
@@ -614,8 +621,8 @@ fq8_dq_pass2_varlen_kernel(CUTE_GRID_CONSTANT P2VarlenParams const params) {
     int const nbn_actual = (actual_len + kBK - 1) / kBK;
     int const nb_end = Is_causal ? min(mb + 1, nbn_actual) : nbn_actual;
     int64_t const tile_row_base = int64_t(h_idx) * params.total_tiles_per_head
-        + params.cu_padded_sq[seq_idx] / (int64_t(kBM) * kBK)
-        + int64_t(mb) * nbn_seq;
+        + flash::dm_varlen_ds_tiles_prefix<kBM, kBK, Is_causal>(params.cu_padded_sq[seq_idx], int64_t(offset_seq))
+        + flash::dm_varlen_ds_row_offset<kBM, kBK, Is_causal>(mb, nbn_seq);
     int const k_tile_base = offset_seq / kBK;
 
     if (tid == 0) {
@@ -718,14 +725,15 @@ fq8_dq_pass2_varlen_kernel(CUTE_GRID_CONSTANT P2VarlenParams const params) {
     for (int i = 0; i < size(acc); i += 2) {
         int const m = get<0>(tCcC(i));
         int const d = get<1>(tCcC(i));
-        uint32_t pack = 0u;
         if (mb * kBM + m < actual_len) {
             float2 const v2 = *reinterpret_cast<float2 const*>(&smem_dq[m * kDqPitch + d]);
             cutlass::bfloat16_t lo(v2.x * fin), hi(v2.y * fin);
-            pack = (uint32_t(reinterpret_cast<uint16_t const&>(hi)) << 16)
-                 | uint32_t(reinterpret_cast<uint16_t const&>(lo));
+            uint32_t const pack = (uint32_t(reinterpret_cast<uint16_t const&>(hi)) << 16)
+                                | uint32_t(reinterpret_cast<uint16_t const&>(lo));
+            *reinterpret_cast<uint32_t*>(dq_base + int64_t(m) * params.dq_row_stride + d) = pack;
+        } else if (!unpadded_out) {
+            *reinterpret_cast<uint32_t*>(dq_base + int64_t(m) * params.dq_row_stride + d) = 0u;
         }
-        *reinterpret_cast<uint32_t*>(dq_base + int64_t(m) * params.dq_row_stride + d) = pack;
     }
 }
 
@@ -790,7 +798,8 @@ void run_fq8_dq_pass2_fp11_varlen(Flash_bwd_fp8_params &params, cudaStream_t str
     int const total_padded = params.total_q;
     if (total_padded <= 0 || params.b <= 0 || params.total_padded_sq <= 0) { return; }
     int const total_mb = total_padded / kBM;
-    int64_t const total_tiles_per_head = params.total_padded_sq / (int64_t(kBM) * kBK);
+    int64_t const total_tiles_per_head = flash::dm_varlen_ds_tiles_prefix<kBM, kBK, Is_causal>(
+        params.total_padded_sq, int64_t(total_padded));
     int32_t const total_tiles = int32_t(int64_t(params.h) * total_tiles_per_head);
     ShapeA_Varlen shape_a = make_shape(Int<kBM>{}, Int<kBK>{}, total_tiles);
     StrideA_Varlen stride_a = make_stride(Int<kBK>{}, _1{}, int64_t(kBM) * kBK);
@@ -805,8 +814,8 @@ void run_fq8_dq_pass2_fp11_varlen(Flash_bwd_fp8_params &params, cudaStream_t str
     P2VarlenParams p2{tma_a, tma_b, shape_a, shape_b, params.psi_ptr,
                       params.dq_ptr, params.dq_row_stride, params.dq_head_stride,
                       params.scale_softmax / 256.0f, params.h, params.h_k, params.b,
-                      params.cu_seqlens_q, params.seqused_q, params.cu_padded_sq,
-                      total_tiles_per_head, total_mb};
+                      params.cu_seqlens_q, params.seqused_q, params.cu_seqlens_out,
+                      params.cu_padded_sq, total_tiles_per_head, total_mb};
     auto* kernel = &fq8p2::fq8_dq_pass2_varlen_kernel<Is_causal>;
     constexpr int kSmem = int(sizeof(SharedStorageVarlen));
     if (kSmem >= 48 * 1024) {

@@ -4,8 +4,8 @@ import torch
 from delta_matching import (
     blocks,
     dm_attn_func,
-    dm_attn_varlen_func,
-    dm_attn_varlen_backward,
+    dm_attn_varlen_packed_func as dm_attn_varlen_func,
+    dm_attn_varlen_packed_backward as dm_attn_varlen_backward,
     make_varlen_metadata,
     pack_varlen_sequences,
     unpack_varlen_tensor,

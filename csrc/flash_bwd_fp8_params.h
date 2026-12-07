@@ -27,6 +27,8 @@ struct Flash_bwd_fp8_params : public Flash_bwd_params {
     // Route-A sequence-packed metadata. Null pointers retain the dense path.
     int const* cu_seqlens_padded;
     int const* seqlens_actual;
+    int const* cu_seqlens_out;   // Optional unpadded start offsets [num_seqs] for direct dQ/dK/dV store
+    int total_out;               // Total unpadded output tokens (used when cu_seqlens_out != nullptr)
     int64_t const* cu_padded_sq;
     int64_t total_padded_sq;
     int num_seqs;
@@ -97,6 +99,8 @@ struct Flash_fwd_fp8_params : public Flash_fwd_params {
     // Route-A sequence-packed metadata. Null pointers retain the dense path.
     int const* cu_seqlens_padded;
     int const* seqlens_actual;
+    int const* cu_seqlens_out;   // Optional unpadded start offsets [num_seqs] for direct O store
+    int total_out;               // Total unpadded output tokens (used when cu_seqlens_out != nullptr)
     int num_seqs;
     bool is_varlen;
     float const* q8s_ptr;

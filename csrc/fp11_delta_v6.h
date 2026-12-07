@@ -218,7 +218,7 @@ struct DeltaV6 {
         int const n_bh = Varlen ? params.num_heads : (params.num_batch * params.num_heads);
         int const p_idx = int(blockIdx.x) / n_bh;
         int const bh = int(blockIdx.x) - p_idx * n_bh;
-        int const p_global = params.npairs - 1 - p_idx;
+        int const p_global = Varlen ? p_idx : (params.npairs - 1 - p_idx);
         int const bidb = Varlen ? 0 : (bh / params.num_heads);
         int const bidh = Varlen ? bh : (bh - bidb * params.num_heads);
         int const bidh_kv = params.qhead_per_khead_divmod.divide(bidh);
@@ -229,15 +229,16 @@ struct DeltaV6 {
         int nbn_seq = params.nbn;
         if constexpr (Varlen) {
             // Grid is always 128-row (ALIGN) so packed sequences that start at 128
-            // still get a CTA. kNWG=4 claims sequence-local 256-row windows;
-            // kNWG=2 covers leftovers. Complementary skip: each padded row is owned
-            // by exactly one of the two launches.
+            // still get a CTA. Seq-ascending + intra-seq causal-descending gives
+            // cross-sequence LPT when sequences are ordered longest-first.
+            // kNWG=4 claims sequence-local 256-row windows; kNWG=2 covers leftovers.
             int const pos = p_global * 128;
             int const seq_idx = dm_varlen_locate_seq(params.cu_seqlens_padded, params.num_seqs, pos);
             offset_seq = params.cu_seqlens_padded[seq_idx];
             int const padded_len = params.cu_seqlens_padded[seq_idx + 1] - offset_seq;
             int const actual_len = params.seqlens_actual[seq_idx];
-            int const local = pos - offset_seq;
+            int const local_fwd = pos - offset_seq;
+            int const local = Is_causal ? (padded_len - 128 - local_fwd) : local_fwd;
             if constexpr (kNWG == 4) {
                 if ((local & 255) != 0 || local + 256 > padded_len) { return; }
             } else {

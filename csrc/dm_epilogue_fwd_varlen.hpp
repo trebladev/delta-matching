@@ -28,35 +28,37 @@ namespace flash {
 
 using namespace cute;
 
-// Zero O/LSE pad rows [actual, padded) per sequence so varlen fwd can allocate
-// empty buffers. D=128 kBlockM=192 tiles do not cover every ALIGN=128 pad slot.
+// Zero O (when packed, i.e. o != nullptr) and LSE pad rows [actual, padded) per sequence
+// so varlen fwd can allocate empty buffers. Grid: (num_seqs, H), 128 threads, 16-B uint4 stores.
 static __global__ void dm_zero_varlen_pad_olse_kernel(
     cutlass::bfloat16_t* __restrict__ o,
     float* __restrict__ lse,
     int const* __restrict__ cu,
     int const* __restrict__ actual,
-    int H, int D, int T,
+    int D, int T,
     int64_t o_row_stride, int64_t o_head_stride)
 {
     int const b = int(blockIdx.x);
+    int const h = int(blockIdx.y);
     int const start = cu[b];
     int const n = actual[b];
     int const npad = cu[b + 1] - start - n;
     if (npad <= 0) { return; }
     int const t0 = start + n;
-    int64_t const n_o = int64_t(npad) * H * D;
-    for (int64_t i = int64_t(threadIdx.x); i < n_o; i += int64_t(blockDim.x)) {
-        int const d = int(i % D);
-        int64_t const tmp = i / D;
-        int const h = int(tmp % H);
-        int const t = t0 + int(tmp / H);
-        o[int64_t(t) * o_row_stride + int64_t(h) * o_head_stride + d] = cutlass::bfloat16_t(0);
+    float* const lse_h = lse + int64_t(h) * T + t0;
+    for (int j = int(threadIdx.x); j < npad; j += int(blockDim.x)) {
+        lse_h[j] = 0.0f;
     }
-    int64_t const n_lse = int64_t(npad) * H;
-    for (int64_t i = int64_t(threadIdx.x); i < n_lse; i += int64_t(blockDim.x)) {
-        int const t = t0 + int(i % npad);
-        int const h = int(i / npad);
-        lse[int64_t(h) * T + t] = 0.0f;
+    if (o != nullptr) {
+        int const d_vec = D >> 3;   // 8 bf16 elements = 16 bytes per uint4
+        int const total_vec = npad * d_vec;
+        uint4 const zero4 = make_uint4(0u, 0u, 0u, 0u);
+        cutlass::bfloat16_t* const o_h = o + int64_t(h) * o_head_stride;
+        for (int i = int(threadIdx.x); i < total_vec; i += int(blockDim.x)) {
+            int const t_off = i / d_vec;
+            int const dv = i - t_off * d_vec;
+            *reinterpret_cast<uint4*>(o_h + int64_t(t0 + t_off) * o_row_stride + (dv << 3)) = zero4;
+        }
     }
 }
 
@@ -147,6 +149,8 @@ struct CollectiveEpilogueFwdVarlen {
         int32_t const nheads_kv;
         int const* cu_seqlens = nullptr;
         int const* seqused = nullptr;
+        int const* cu_seqlens_o = nullptr;
+        int seqlen_lse = 0;
     };
 
     struct Params {
@@ -159,6 +163,7 @@ struct CollectiveEpilogueFwdVarlen {
         TMA_O tma_store_O;
         int const* cu_seqlens;
         int const* seqused;
+        int const* cu_seqlens_o;
     };
 
     static Params
@@ -166,10 +171,13 @@ struct CollectiveEpilogueFwdVarlen {
         Tensor mO = make_tensor(make_gmem_ptr(args.ptr_O), args.shape_O, args.stride_O);
         TMA_O tma_store_O = make_tma_copy(
             GmemTiledCopyOTMA{}, mO, SmemLayoutO{}, select<0, 1>(TileShape_MNK_PV{}), _1{});
+        ShapeLSE shape_lse = make_shape(
+            args.seqlen_lse > 0 ? args.seqlen_lse : get<0>(args.shape_O),
+            get<2>(args.shape_O), get<3>(args.shape_O), get<4>(args.shape_O));
         return {
             args.ptr_O, args.shape_O, args.stride_O,
-            args.ptr_LSE, select<0, 2, 3, 4>(args.shape_O), args.stride_LSE,
-            tma_store_O, args.cu_seqlens, args.seqused
+            args.ptr_LSE, shape_lse, args.stride_LSE,
+            tma_store_O, args.cu_seqlens, args.seqused, args.cu_seqlens_o
         };
     }
 
@@ -188,10 +196,13 @@ struct CollectiveEpilogueFwdVarlen {
           int thread_idx,
           cute::tuple<int32_t, int32_t, int32_t, int32_t> const& block_coord) {
         auto [m_block, bidh, bidb, split_idx] = block_coord;
-        int const offset_o = params.cu_seqlens[bidb];
-        int const padded_len = params.cu_seqlens[bidb + 1] - offset_o;
+        int const offset_lse = params.cu_seqlens[bidb];
+        int const padded_len = params.cu_seqlens[bidb + 1] - offset_lse;
         int const seqlen_o = params.seqused[bidb];
-        bool const can_tma_store = (m_block + 1) * kBlockM <= padded_len;
+        bool const unpadded_o = (params.cu_seqlens_o != nullptr);
+        int const offset_o = unpadded_o ? params.cu_seqlens_o[bidb] : offset_lse;
+        int const limit_o = unpadded_o ? seqlen_o : padded_len;
+        bool const can_tma_store = (m_block + 1) * kBlockM <= limit_o;
 
         auto thread_mma = tiled_mma.get_thread_slice(thread_idx);
         Tensor taccOcO = thread_mma.partition_C(cute::make_identity_tensor(select<0, 1>(TileShape_MNK_PV{})));
@@ -229,7 +240,7 @@ struct CollectiveEpilogueFwdVarlen {
         // Write LSE for valid rows; pad rows [seqlen_o, padded_len) are 0.0f so O/LSE
         // do not depend on a host memset of the output buffers.
         Tensor mLSE = make_tensor(
-            make_gmem_ptr(params.ptr_LSE + int64_t(offset_o) * get<0>(params.stride_LSE)),
+            make_gmem_ptr(params.ptr_LSE + int64_t(offset_lse) * get<0>(params.stride_LSE)),
             params.shape_LSE, params.stride_LSE)(_, bidh, _0{}, _0{});
         #pragma unroll
         for (int mi = 0; mi < size(lse); ++mi) {
@@ -284,10 +295,10 @@ struct CollectiveEpilogueFwdVarlen {
                 tOpO(k) = get<1>(tOcO(_0{}, _0{}, k)) < get<1>(params.shape_O);
             }
             Tensor tOgO = gmem_thr_copy_O.partition_D(gO);
-            // Pad rows are already 0 in tOrO_g; write through padded_len so O pad
-            // slots are defined without a host memset (must not cross into seq b+1).
+            // Pad rows are already 0 in tOrO_g; write through limit_o (seqlen_o when unpadded,
+            // padded_len when packed) so seq b+1 is never overwritten.
             flash::copy</*Is_even_MN=*/false, /*Is_even_K=*/false, /*Clear_OOB_MN=*/false, /*Clear_OOB_K=*/false>(
-                gmem_tiled_copy_O, tOrO_g, tOgO, tOcO, tOpO, padded_len - m_block * kBlockM);
+                gmem_tiled_copy_O, tOrO_g, tOgO, tOcO, tOpO, limit_o - m_block * kBlockM);
         }
     }
 
@@ -298,11 +309,14 @@ struct CollectiveEpilogueFwdVarlen {
                int thread_idx,
                cute::tuple<int32_t, int32_t, int32_t, int32_t> const& block_coord) {
         auto [m_block, bidh, bidb, split_idx] = block_coord;
-        int const offset_o = params.cu_seqlens[bidb];
-        int const padded_len = params.cu_seqlens[bidb + 1] - offset_o;
+        int const offset_lse = params.cu_seqlens[bidb];
+        int const padded_len = params.cu_seqlens[bidb + 1] - offset_lse;
         int const seqlen_o = params.seqused[bidb];
+        bool const unpadded_o = (params.cu_seqlens_o != nullptr);
+        int const offset_o = unpadded_o ? params.cu_seqlens_o[bidb] : offset_lse;
+        int const limit_o = unpadded_o ? seqlen_o : padded_len;
         Tensor mLSE = make_tensor(
-            make_gmem_ptr(params.ptr_LSE + int64_t(offset_o) * get<0>(params.stride_LSE)),
+            make_gmem_ptr(params.ptr_LSE + int64_t(offset_lse) * get<0>(params.stride_LSE)),
             params.shape_LSE, params.stride_LSE)(_, bidh, _0{}, _0{});
         if (thread_idx < kBlockM) {
             int const row = m_block * kBlockM + thread_idx;
@@ -325,7 +339,7 @@ struct CollectiveEpilogueFwdVarlen {
         Tensor tOrO = make_fragment_like(tOgO);
         cute::clear(tOrO);
         flash::copy</*Is_even_MN=*/false, /*Is_even_K=*/false, /*Clear_OOB_MN=*/false, /*Clear_OOB_K=*/false>(
-            gmem_tiled_copy_O, tOrO, tOgO, tOcO, tOpO, padded_len - m_block * kBlockM);
+            gmem_tiled_copy_O, tOrO, tOgO, tOcO, tOpO, limit_o - m_block * kBlockM);
     }
 };
 

@@ -214,6 +214,36 @@ int dm_varlen_locate_seq(int const* __restrict__ cu_seqlens_padded, int num_seqs
     return lo;
 }
 
+// Compact varlen dS8/psi tile counts and row offsets for ALIGN=128 sequences.
+// Causal mode stores only the lower triangle (~2x smaller workspace):
+//   - D=128 (kBM=64, kBN=128): row mb has (mb/2 + 1) tiles -> per-seq sum = padded^2/16384 + padded/128
+//   - D=256 (kBM=64, kBN=64):  row mb has (mb + 1) tiles   -> per-seq sum = padded^2/8192  + padded/128
+template <int kBM, int kBN, bool Is_causal>
+CUTLASS_HOST_DEVICE
+int64_t dm_varlen_ds_tiles_prefix(int64_t padded_sq_prefix, int64_t padded_tok_prefix) {
+    if constexpr (Is_causal) {
+        return padded_sq_prefix / (int64_t(2) * kBM * kBN) + padded_tok_prefix / 128;
+    } else {
+        return padded_sq_prefix / (int64_t(kBM) * kBN);
+    }
+}
+
+template <int kBM, int kBN, bool Is_causal>
+CUTLASS_HOST_DEVICE
+int64_t dm_varlen_ds_row_offset(int mb, int nbn_seq) {
+    if constexpr (Is_causal) {
+        if constexpr (kBN == 2 * kBM) {
+            int64_t const k = mb >> 1;
+            int64_t const r = mb & 1;
+            return (k + r) * (k + 1);
+        } else {
+            return int64_t(mb) * (mb + 1) / 2;
+        }
+    } else {
+        return int64_t(mb) * nbn_seq;
+    }
+}
+
 // Single-tile (non-persistent) varlen backward scheduler.
 // Eliminates persistent smem_k/v vs epilogue smem_dk/dv union races and needs no
 // tile_count_semaphore memset or host sync (100% CUDA-Graph compatible).
@@ -247,6 +277,7 @@ public:
 
     static dim3
     get_grid_shape(Params const& params, int /*num_sm*/) {
+        // x = global_nb (fastest: CTAs in a wave share Q/dO/Qt/dOt of the same query head in L2).
         return {uint32_t(params.num_block), uint32_t(params.num_head), 1u};
     }
 

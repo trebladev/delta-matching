@@ -30,7 +30,10 @@ import torch
 _LAZY = {"dm_attn_func_bhnd": ".attn", "blocks": ".core", "dm_attn_func_plain": ".core",
          "varlen_align": ".varlen", "make_varlen_metadata": ".varlen", "pack_varlen_sequences": ".varlen",
          "unpack_varlen_tensor": ".varlen", "quant_qkv_varlen": ".varlen", "doq_varlen": ".varlen",
-         "dm_attn_varlen_func": ".varlen", "dm_attn_varlen_backward": ".varlen"}
+         "dm_attn_varlen_func": ".varlen", "dm_attn_varlen_backward": ".varlen",
+         "dm_attn_varlen_packed_func": ".varlen", "dm_attn_varlen_packed_backward": ".varlen",
+         "make_varlen_plan": ".varlen", "make_unpadded_varlen_plan": ".varlen",
+         "dm_attn_varlen_unpadded_func": ".varlen"}
 _SUBMODULES = ("attn", "constants", "core", "doq", "producers", "quant", "split", "twins", "varlen")
 
 
@@ -48,9 +51,12 @@ __version__ = "0.1.0"
 KERNEL_NUMERICS = {"128": "Delta-Matching-128 v3", "256": "Delta-Matching-256 v1"}
 FA_SRC_COMMIT = "0251105a2fb19d2957484b7f023cd8c115286ced"
 CUTLASS_COMMIT = "7127592069c2fe01b041e174ba4345ef9b279671"
-__all__ = ["dm_attn_func", "dm_attn_func_bhnd", "dm_attn_func_plain", "flash_attn_func", "blocks", "kernel_version",
+__all__ = ["dm_attn_func", "dm_attn_func_bhnd", "dm_attn_func_plain", "flash_attn_func",
+           "flash_attn_varlen_func", "blocks", "kernel_version",
            "varlen_align", "make_varlen_metadata", "pack_varlen_sequences", "unpack_varlen_tensor",
            "quant_qkv_varlen", "doq_varlen", "dm_attn_varlen_func", "dm_attn_varlen_backward",
+           "dm_attn_varlen_packed_func", "dm_attn_varlen_packed_backward",
+           "make_varlen_plan", "make_unpadded_varlen_plan", "dm_attn_varlen_unpadded_func",
            "__version__", "KERNEL_NUMERICS"]
 
 
@@ -80,6 +86,79 @@ def flash_attn_func(q, k, v, dropout_p=0.0, softmax_scale=None, causal=False, wi
     if return_attn_probs:
         raise NotImplementedError("delta_matching: return_attn_probs is not implemented")
     return dm_attn_func(q, k, v, softmax_scale=softmax_scale, causal=causal, mode=mode)
+
+
+def flash_attn_varlen_func(
+    q,
+    k,
+    v,
+    cu_seqlens_q,
+    cu_seqlens_k,
+    max_seqlen_q,
+    max_seqlen_k,
+    dropout_p=0.0,
+    softmax_scale=None,
+    causal=False,
+    window_size=(-1, -1),
+    softcap=0.0,
+    alibi_slopes=None,
+    deterministic=False,
+    return_attn_probs=False,
+    block_table=None,
+    *,
+    seqused_q=None,
+    seqused_k=None,
+    qv=None,
+    q_descale=None,
+    k_descale=None,
+    v_descale=None,
+    attention_chunk=0,
+    num_splits=1,
+    pack_gqa=None,
+    sm_margin=0,
+    mode="matched",
+    sort_lpt=True,
+    plan=None,
+):
+    """Drop-in replacement for FlashAttention-2 and FlashAttention-3 `flash_attn_varlen_func` on Hopper SM90.
+
+    Matches FlashAttention-2's 16-argument positional/keyword signature and additionally accepts
+    FlashAttention-3 keyword arguments (`seqused_q`, `seqused_k`, etc.). Unsupported features
+    raise `NotImplementedError`; `deterministic` is accepted and ignored (outputs are always
+    deterministic). Internally quantizes directly into ALIGN=128 FP8 buffers and writes unpadded
+    O/dQ/dK/dV back with zero caller-side padding."""
+    if dropout_p != 0.0:
+        raise NotImplementedError("delta_matching: dropout is not implemented (dropout_p must be 0)")
+    if tuple(window_size) != (-1, -1):
+        raise NotImplementedError("delta_matching: sliding windows are not implemented (window_size must be (-1, -1))")
+    if softcap != 0.0:
+        raise NotImplementedError("delta_matching: softcap is not implemented")
+    if alibi_slopes is not None:
+        raise NotImplementedError("delta_matching: alibi_slopes are not implemented")
+    if return_attn_probs:
+        raise NotImplementedError("delta_matching: return_attn_probs is not implemented")
+    if block_table is not None:
+        raise NotImplementedError("delta_matching: paged KV (block_table) is not implemented")
+    if qv is not None:
+        raise NotImplementedError("delta_matching: qv is not implemented")
+    if q_descale is not None or k_descale is not None or v_descale is not None:
+        raise NotImplementedError("delta_matching: custom FP8 descales are not implemented (quantization is online)")
+    if attention_chunk != 0:
+        raise NotImplementedError("delta_matching: chunked attention (attention_chunk) is not implemented")
+    if num_splits != 1:
+        raise NotImplementedError("delta_matching: num_splits != 1 is not implemented")
+    if pack_gqa not in (None, False):
+        raise NotImplementedError("delta_matching: pack_gqa is not implemented")
+    if sm_margin != 0:
+        raise NotImplementedError("delta_matching: sm_margin != 0 is not implemented")
+    from .varlen import dm_attn_varlen_func
+    return dm_attn_varlen_func(
+        q, k, v, cu_seqlens_q, cu_seqlens_k=cu_seqlens_k,
+        max_seqlen_q=max_seqlen_q, max_seqlen_k=max_seqlen_k,
+        seqused_q=seqused_q, seqused_k=seqused_k,
+        softmax_scale=softmax_scale, causal=causal,
+        mode=mode, sort_lpt=sort_lpt, plan=plan,
+    )
 
 
 def kernel_version():

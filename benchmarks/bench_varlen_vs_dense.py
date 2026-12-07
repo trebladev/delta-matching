@@ -8,7 +8,7 @@ import torch
 from delta_matching import (
     dm_attn_func,
     dm_attn_varlen_func,
-    pack_varlen_sequences,
+    make_varlen_plan,
     varlen_align,
 )
 
@@ -61,19 +61,23 @@ def run_case(name: str, seqlens: list[int], H: int, Hk: int, D: int, causal: boo
         vd[b, :n] = v_list[b]
         dod[b, :n] = do_list[b]
 
-    # Route-A packed varlen
-    qv, kv, vv, cu, actual, sq = pack_varlen_sequences(q_list, k_list, v_list)
-    dov = torch.zeros_like(qv)
-    for b, (start, n) in enumerate(zip(cu[:-1].tolist(), seqlens)):
-        dov[start:start + n] = do_list[b]
-    total_padded = int(qv.shape[0])
-    total_sq = int(sq[-1].item())
+    # FlashAttention-aligned unpadded varlen
+    cu = torch.zeros((B + 1,), device=dev, dtype=torch.int32)
+    cu[1:] = torch.cumsum(torch.tensor(seqlens, device=dev, dtype=torch.int32), dim=0)
+    qv = torch.cat(q_list, dim=0)
+    kv = torch.cat(k_list, dim=0)
+    vv = torch.cat(v_list, dim=0)
+    dov = torch.cat(do_list, dim=0)
+    max_s = max(seqlens)
+    plan = make_varlen_plan(cu, head_dim=D, sort_lpt=True)
+    total_padded = plan["total_padded"]
+    total_sq = plan["total_padded_sq"]
 
     # 1. Forward only
     with torch.no_grad():
         dense_fwd = _bench_ms(lambda: dm_attn_func(qd, kd, vd, causal=causal, mode=mode), warmup, iters)
         varlen_fwd = _bench_ms(
-            lambda: dm_attn_varlen_func(qv, kv, vv, cu, actual, cu_padded_sq=sq, causal=causal, mode=mode, total_padded_sq=total_sq),
+            lambda: dm_attn_varlen_func(qv, kv, vv, cu, cu, max_s, max_s, causal=causal, mode=mode, plan=plan),
             warmup,
             iters,
         )
@@ -90,7 +94,7 @@ def run_case(name: str, seqlens: list[int], H: int, Hk: int, D: int, causal: boo
         q = qv.detach().requires_grad_(True)
         k = kv.detach().requires_grad_(True)
         v = vv.detach().requires_grad_(True)
-        o = dm_attn_varlen_func(q, k, v, cu, actual, cu_padded_sq=sq, causal=causal, mode=mode, total_padded_sq=total_sq)
+        o = dm_attn_varlen_func(q, k, v, cu, cu, max_s, max_s, causal=causal, mode=mode, plan=plan)
         o.backward(dov)
 
     dense_tot = _bench_ms(dense_fb, warmup, iters)

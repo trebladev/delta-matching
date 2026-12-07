@@ -428,15 +428,17 @@ void run_flash_bwd_fp11_varlen_d128(Flash_bwd_fp8_params &params, cudaStream_t s
         false /*kv_psi_only*/, Fp8BwdQueryBand{},
         params.cu_padded_sq, params.total_padded_sq
     };
+    int const total_out = (params.cu_seqlens_out != nullptr) ? params.total_out : total_padded;
+    int const* const cu_out_dkv = (params.cu_seqlens_out != nullptr) ? params.cu_seqlens_out : params.cu_seqlens_k;
     typename CollectiveEpilogue::Arguments epilogue_args {
         static_cast<ElementOut*>(params.dk_ptr),
-        {total_padded, params.d, params.h, 1},
+        {total_out, params.d, params.h, 1},
         {params.dk_row_stride, _1{}, params.dk_head_stride, int64_t(0)},
         static_cast<ElementOut*>(params.dv_ptr),
-        {total_padded, params.dv, params.h, 1},
+        {total_out, params.dv, params.h, 1},
         {params.dv_row_stride, _1{}, params.dv_head_stride, int64_t(0)},
         params.b, params.h, params.dk_semaphore, params.dv_semaphore,
-        params.cu_seqlens_k, params.seqused_k,
+        cu_out_dkv, params.seqused_k,
     };
     int const num_blocks_n = total_padded / kBlockN;
     typename flash::TileSchedulerArguments scheduler_args {
@@ -538,15 +540,17 @@ void run_flash_bwd_fp11_varlen_d256(Flash_bwd_fp8_params &params, cudaStream_t s
         false /*kv_psi_only*/, 0 /*ds_key_tile_begin*/, Fp8BwdTwoAxis{},
         params.cu_padded_sq, params.total_padded_sq
     };
+    int const total_out = (params.cu_seqlens_out != nullptr) ? params.total_out : total_padded;
+    int const* const cu_out_dkv = (params.cu_seqlens_out != nullptr) ? params.cu_seqlens_out : params.cu_seqlens_k;
     typename CollectiveEpilogue::Arguments epilogue_args {
         static_cast<ElementOut*>(params.dk_ptr),
-        {total_padded, params.d, params.h, 1},
+        {total_out, params.d, params.h, 1},
         {params.dk_row_stride, _1{}, params.dk_head_stride, int64_t(0)},
         static_cast<ElementOut*>(params.dv_ptr),
-        {total_padded, params.dv, params.h, 1},
+        {total_out, params.dv, params.h, 1},
         {params.dv_row_stride, _1{}, params.dv_head_stride, int64_t(0)},
         params.b, params.h, params.dk_semaphore, params.dv_semaphore,
-        params.cu_seqlens_k, params.seqused_k,
+        cu_out_dkv, params.seqused_k,
     };
     int const num_blocks_n = total_padded / kBlockN;
     typename flash::TileSchedulerArguments scheduler_args {

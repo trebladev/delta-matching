@@ -34,10 +34,16 @@ def _bwd_streams(device):
     return _bwd_stream_pool[key]
 
 
-def _bwd_heads_per_call(B, H, Hkv, n_rep, N, cu_padded_sq=None, total_padded_sq=None):
-    """Query heads per backward call: H (no split), n_rep (per KV group) or 1 (per head)."""
-    # Dense compatibility uses B*N*N. Route-A packed sequences use the exact
-    # sum of per-sequence padded squares and avoid charging cross-sequence tiles.
+def _bwd_heads_per_call(
+    B, H, Hkv, n_rep, N,
+    cu_padded_sq=None, total_padded_sq=None,
+    causal: bool = False, total_padded: int | None = None, head_dim: int | None = None,
+):
+    """Query heads per backward call.
+    Dense: H (no split), n_rep (per KV group) or 1 (per head).
+    Varlen: uses exact causal/full tile workspace and selects the largest multi-KV-group
+    or intra-KV-group chunk size that fits DM_BWD_WS_LIMIT_GB."""
+    is_varlen = (total_padded_sq is not None) or (cu_padded_sq is not None)
     if total_padded_sq is not None:
         total_sq = float(total_padded_sq)
     elif cu_padded_sq is None:
@@ -46,17 +52,29 @@ def _bwd_heads_per_call(B, H, Hkv, n_rep, N, cu_padded_sq=None, total_padded_sq=
         if cu_padded_sq.numel() != B + 1:
             raise ValueError("cu_padded_sq must have shape [B + 1]")
         total_sq = float(cu_padded_sq[-1].item())
-    ws = total_sq
+    if is_varlen and causal and total_padded is not None and head_dim is not None:
+        kbn = 128 if head_dim == 128 else 64
+        tiles_per_head = (int(total_sq) // (2 * 64 * kbn)) + (int(total_padded) // 128)
+        ws = float(tiles_per_head * (64 * kbn + 4))
+    else:
+        ws = total_sq
     if _BWD_GROUPS in ("off", "0", "1"):
         return H
     if _BWD_GROUPS == "kv":
         return n_rep
     if _BWD_GROUPS == "head":
         return 1
-    for hp in (H, n_rep, 1):
-        if ws * hp <= _BWD_WS_LIMIT:
-            return hp
-    return 1
+    if not is_varlen:
+        for hp in (H, n_rep, 1):
+            if ws * hp <= _BWD_WS_LIMIT:
+                return hp
+        return 1
+    if ws <= 0.0 or ws * H <= _BWD_WS_LIMIT:
+        return H
+    if ws * n_rep <= _BWD_WS_LIMIT:
+        kv_cnt = min(Hkv, max(1, int(_BWD_WS_LIMIT // (ws * n_rep))))
+        return kv_cnt * n_rep
+    return max(1, min(n_rep, int(_BWD_WS_LIMIT // ws)))
 
 
 def _bwd_by_head_groups(ops, a, sm, B, H, Hkv, n_rep, N, D, hp, matched_delta=False, causal=True):
@@ -110,10 +128,12 @@ def _bwd_by_head_groups(ops, a, sm, B, H, Hkv, n_rep, N, D, hp, matched_delta=Fa
 def _bwd_varlen_by_head_groups(
     ops, a, cu, actual, cu_sq, total_padded_sq, sm,
     H, Hkv, n_rep, T, D, hp, matched_delta=False, causal=True,
+    cu_out=None, total_out: int | None = None, fold_gqa: bool = False,
 ):
-    """ops.bwd_fp8_t_varlen on hp query heads at a time (hp = n_rep or 1); packed 3-D layouts:
-    dO8/Q8 (T, H, D), K8kv/V8kv (T, Hkv, D), Lse/Dlt (H, T), kTtkv (Hkv, D, T), Qt/dOt (H, D, T),
-    Q8s/dO8s (H, nb_q), K8skv/V8skv (Hkv, nb_k). Returns (dq, dk, dv) each (T, H, D) bf16."""
+    """ops.bwd_fp8_t_varlen on hp query heads at a time (multi-KV-group or intra-KV-group);
+    packed 3-D layouts: dO8/Q8 (T, H, D), K8kv/V8kv (T, Hkv, D), Lse/Dlt (H, T),
+    kTtkv (Hkv, D, T), Qt/dOt (H, D, T), Q8s/dO8s (H, nb_q), K8skv/V8skv (Hkv, nb_k).
+    Returns (dq [(T_out, H, D)], dk [(T_out, Hkv|H, D)], dv [(T_out, Hkv|H, D)]) bf16."""
     dO8, Q8, K8kv, V8kv, Lse, Dlt, kTtkv, Qt, dOt, Q8s, K8skv, V8skv, dO8s = a
     assert matched_delta or Dlt is not None, "the all-heads delta is required unless the delta is taken per group"
     if matched_delta and D == 128:
@@ -122,21 +142,37 @@ def _bwd_varlen_by_head_groups(
             cu, actual, cu_sq, total_padded_sq, causal,
         )
         matched_delta = False
-    groups = list(range(0, H, hp))
-    K = min(_BWD_STREAMS, len(groups))
-    cur = torch.cuda.current_stream(dO8.device)
-    streams = _bwd_streams(dO8.device)[:K] if K > 1 else [cur]
+
+    if hp >= n_rep:
+        kv_step = max(1, hp // n_rep)
+        chunks = [
+            (slice(g * n_rep, min(g + kv_step, Hkv) * n_rep), slice(g, min(g + kv_step, Hkv)))
+            for g in range(0, Hkv, kv_step)
+        ]
+    else:
+        chunks = []
+        for g in range(Hkv):
+            base = g * n_rep
+            end = base + n_rep
+            for h0 in range(base, end, hp):
+                chunks.append((slice(h0, min(h0 + hp, end)), slice(g, g + 1)))
+
+    T_out = T if total_out is None else int(total_out)
+    dev = dO8.device
+    inline_fold = fold_gqa and (Hkv < H) and (hp >= n_rep)
+    dq_out = torch.empty((T_out, H, D), device=dev, dtype=torch.bfloat16)
+    dk_out = torch.empty((T_out, Hkv if inline_fold else H, D), device=dev, dtype=torch.bfloat16)
+    dv_out = torch.empty((T_out, Hkv if inline_fold else H, D), device=dev, dtype=torch.bfloat16)
+
+    K = min(_BWD_STREAMS, len(chunks))
+    cur = torch.cuda.current_stream(dev)
+    streams = _bwd_streams(dev)[:K] if K > 1 else [cur]
     if K > 1:
         ready = torch.cuda.Event()
         ready.record(cur)
         for s in streams:
             s.wait_event(ready)
-    outs = []
-    for i, h0 in enumerate(groups):
-        hs = slice(h0, h0 + hp)
-        g = h0 // n_rep
-        ks = slice(g, g + 1)
-        assert (h0 + hp - 1) // n_rep == g, "a call must stay inside one KV group"
+    for i, (hs, ks) in enumerate(chunks):
         s = streams[i % K]
         with torch.cuda.stream(s):
             dO8_g = dO8[:, hs]
@@ -164,17 +200,37 @@ def _bwd_varlen_by_head_groups(
                 )
             else:
                 Dlt_g = Dlt[hs].contiguous()
-            out = ops.bwd_fp8_t_varlen(
-                dO8_g, Q8_g, K8_g, V8_g, Lse_g, Dlt_g,
-                kTt_g, Qt[hs].contiguous(), dOt[hs].contiguous(),
-                Q8s_g, K8s_g, V8s_g, dO8s_g,
-                cu, actual, cu_sq, total_padded_sq, sm, causal,
-            )
+            if cu_out is not None:
+                dq_g, dk_g, dv_g = ops.bwd_fp8_t_varlen(
+                    dO8_g, Q8_g, K8_g, V8_g, Lse_g, Dlt_g,
+                    kTt_g, Qt[hs].contiguous(), dOt[hs].contiguous(),
+                    Q8s_g, K8s_g, V8s_g, dO8s_g,
+                    cu, actual, cu_sq, total_padded_sq, sm, causal,
+                    cu_out, T_out,
+                )
+            else:
+                dq_g, dk_g, dv_g = ops.bwd_fp8_t_varlen(
+                    dO8_g, Q8_g, K8_g, V8_g, Lse_g, Dlt_g,
+                    kTt_g, Qt[hs].contiguous(), dOt[hs].contiguous(),
+                    Q8s_g, K8s_g, V8s_g, dO8s_g,
+                    cu, actual, cu_sq, total_padded_sq, sm, causal,
+                )
+            dq_out[:, hs].copy_(dq_g)
+            if inline_fold:
+                kv_cnt = ks.stop - ks.start
+                dk_out[:, ks].copy_(dk_g.reshape(T_out, kv_cnt, n_rep, D).sum(2))
+                dv_out[:, ks].copy_(dv_g.reshape(T_out, kv_cnt, n_rep, D).sum(2))
+            else:
+                dk_out[:, hs].copy_(dk_g)
+                dv_out[:, hs].copy_(dv_g)
             if K > 1:
-                for t in out:
-                    t.record_stream(cur)
-            outs.append(out)
+                dq_g.record_stream(cur)
+                dk_g.record_stream(cur)
+                dv_g.record_stream(cur)
     if K > 1:
         for s in streams:
             cur.wait_stream(s)
-    return tuple(torch.cat([o[i] for o in outs], dim=1) for i in range(3))
+    if fold_gqa and (Hkv < H) and not inline_fold:
+        dk_out = dk_out.reshape(T_out, Hkv, n_rep, D).sum(2)
+        dv_out = dv_out.reshape(T_out, Hkv, n_rep, D).sum(2)
+    return dq_out, dk_out, dv_out

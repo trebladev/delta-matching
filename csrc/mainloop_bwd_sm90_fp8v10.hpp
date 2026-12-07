@@ -17,6 +17,7 @@
 
 #include "named_barrier.hpp"
 #include "seqlen.h"
+#include "dm_varlen_scheduler.hpp"
 #include "block.h"
 #include "mask.h"
 #include "softmax.h"
@@ -750,7 +751,9 @@ struct CollectiveMainloopBwdSm90Fp8V10 {
         // ## V10 (split bwd): the dS8 tile-store TMA (de-swizzles SmemLayoutPdS).
         TMA_dS8 tma_store_dS8 = [&] {
             if constexpr (Varlen) {
-                int32_t const total_tiles = int32_t((int64_t(get<2>(args.shape_Q)) * args.total_padded_sq) / (int64_t(kBlockMh) * kBlockN));
+                int64_t const tiles_per_head = flash::dm_varlen_ds_tiles_prefix<kBlockMh, kBlockN, Is_causal>(
+                    args.total_padded_sq, int64_t(get<0>(args.shape_Q)));
+                int32_t const total_tiles = int32_t(int64_t(get<2>(args.shape_Q)) * tiles_per_head);
                 Tensor mDS8 = make_tensor(make_gmem_ptr(args.ptr_dS8),
                     make_shape(Int<kBlockMh>{}, Int<kBlockN>{}, total_tiles),
                     make_stride(Int<kBlockN>{}, _1{}, int64_t(kBlockMh) * kBlockN));
@@ -1776,9 +1779,14 @@ struct CollectiveMainloopBwdSm90Fp8V10 {
         float const* fq8_do8s_base = params.ptr_do8s + fq8_bh * params.nblk_q + fq8_q_blk_off;
         int const fq8_padded_len_k = Varlen ? (params.cu_seqlens_k[bidb + 1] - params.cu_seqlens_k[bidb]) : 0;
         int const fq8_nbn_seq = Varlen ? (fq8_padded_len_k / kBlockN) : params.nbn;
-        int64_t const fq8_total_tiles_per_head = Varlen ? (params.total_padded_sq / (int64_t(kBlockMh) * kBlockN)) : 0;
+        int64_t const fq8_total_tiles_per_head = Varlen
+            ? flash::dm_varlen_ds_tiles_prefix<kBlockMh, kBlockN, Is_causal>(
+                  params.total_padded_sq, int64_t(get<0>(params.shape_Q)))
+            : 0;
         int64_t const fq8_tile_base_seq = Varlen
-            ? (int64_t(bidh) * fq8_total_tiles_per_head + params.cu_padded_sq[bidb] / (int64_t(kBlockMh) * kBlockN))
+            ? (int64_t(bidh) * fq8_total_tiles_per_head
+               + flash::dm_varlen_ds_tiles_prefix<kBlockMh, kBlockN, Is_causal>(
+                     params.cu_padded_sq[bidb], int64_t(params.cu_seqlens_q[bidb])))
             : 0;
         int32_t const fq8_total_tiles_ds8 = Varlen
             ? int32_t(int64_t(get<2>(params.shape_Q)) * fq8_total_tiles_per_head)
@@ -2280,7 +2288,8 @@ struct CollectiveMainloopBwdSm90Fp8V10 {
                         auto blk_tma_dS8 = params.tma_store_dS8.get_slice(_0{});
                         Tensor tdS8s = blk_tma_dS8.partition_S(sdS(_, _, _0{}));
                         if constexpr (Varlen) {
-                            int32_t const fq8_tile_idx = int32_t(fq8_tile_base_seq + int64_t(m_block) * fq8_nbn_seq + n_block);
+                            int32_t const fq8_tile_idx = int32_t(
+                                fq8_tile_base_seq + flash::dm_varlen_ds_row_offset<kBlockMh, kBlockN, Is_causal>(m_block, fq8_nbn_seq) + n_block);
                             Tensor mdS8 = params.tma_store_dS8.get_tma_tensor(
                                 make_shape(Int<kBlockM>{}, Int<kBlockN>{}, fq8_total_tiles_ds8));
                             Tensor gdS8 = mdS8(_, _, fq8_tile_idx);
@@ -2299,8 +2308,13 @@ struct CollectiveMainloopBwdSm90Fp8V10 {
                     // PSISTG: this tile's psi for pass 2 (0.0f = the FP11-F2 zero-tile sentinel), same value, stored next to the
                     // dS' tile store instead of between the exchange stores before the PdS barrier.
                     if (thread_idx == 0) {
-                        int64_t const fq8_psi_stride = Varlen ? fq8_nbn_seq : params.nbn;
-                        fq8_psi_row[int64_t(m_block - query_base) * fq8_psi_stride] = fq8_tile_zero ? 0.0f : fq8_psi;
+                        if constexpr (Varlen) {
+                            int64_t const fq8_tile_idx = fq8_tile_base_seq
+                                + flash::dm_varlen_ds_row_offset<kBlockMh, kBlockN, Is_causal>(m_block, fq8_nbn_seq) + n_block;
+                            params.ptr_psi[fq8_tile_idx] = fq8_tile_zero ? 0.0f : fq8_psi;
+                        } else {
+                            fq8_psi_row[int64_t(m_block - query_base) * params.nbn] = fq8_tile_zero ? 0.0f : fq8_psi;
+                        }
                     }
                     // ## FP11-M4: in-window dV rescale = the v10 sequence
                     // VERBATIM (the window fragment was re-zeroed at the last
@@ -2587,7 +2601,7 @@ struct CollectiveMainloopBwdSm90Fp8V10 {
                 float const fq8_psi_inv = fq8_tile_zero ? 0.0f : 1.0f / fq8_psi;
                 if (thread_idx == 0) {
                     int64_t const fq8_tile_idx = Varlen
-                        ? (fq8_tile_base_seq + int64_t(m64) * fq8_nbn_seq + n_block)
+                        ? (fq8_tile_base_seq + flash::dm_varlen_ds_row_offset<kBlockMh, kBlockN, Is_causal>(m64, fq8_nbn_seq) + n_block)
                         : ((int64_t(fq8_bh) * params.nbm + m64 - query_base) * params.nbn + n_block - params.ds_key_tile_begin);
                     params.ptr_psi[fq8_tile_idx] = fq8_tile_zero ? 0.0f : fq8_psi;
                 }
@@ -2629,7 +2643,8 @@ struct CollectiveMainloopBwdSm90Fp8V10 {
                     auto blk_tma_dS8 = params.tma_store_dS8.get_slice(_0{});
                     Tensor tdS8s = blk_tma_dS8.partition_S(sdS(_, _, _0{}));
                     if constexpr (Varlen) {
-                        int32_t const fq8_tile_idx = int32_t(fq8_tile_base_seq + int64_t(m64) * fq8_nbn_seq + n_block);
+                        int32_t const fq8_tile_idx = int32_t(
+                            fq8_tile_base_seq + flash::dm_varlen_ds_row_offset<kBlockMh, kBlockN, Is_causal>(m64, fq8_nbn_seq) + n_block);
                         Tensor mdS8 = params.tma_store_dS8.get_tma_tensor(
                             make_shape(Int<kBlockMh>{}, Int<kBlockN>{}, fq8_total_tiles_ds8));
                         Tensor gdS8 = mdS8(_, _, fq8_tile_idx);
